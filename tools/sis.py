@@ -9,7 +9,7 @@ test vectors (tests/test_sis.py). Every multi-byte field is sent most significan
 (A.2.2.1, A.2.2.2 Figure A-1(c)).
 
 The server answers bind, unbind and keep-alive itself, rejects what SIS rules out (an unbound
-client, a SAP other than the two client SAPs, a U_PDU over the MTU, a mode other than non-ARQ),
+client, a SAP other than the two client SAPs, a request over the MTU, an unsupported mode),
 and hands each other S_UNIDATA_REQUEST to the controller, which answers it once: a result after the
 key, or reject.
 
@@ -38,6 +38,9 @@ SYNC = b"\x90\xeb"
 VERSION = 0x00
 HEADER = 5
 MAX_BODY = 0xFFFF
+# A.2.1.3(4-6) limits requests, not received radio traffic. A.2.2.21
+# takes 13 bytes inside the two-byte primitive length for modes 1 and 2.
+MAX_INDICATION_UPDU = MAX_BODY - 13
 
 # Type numbers: the first byte of each primitive (A.2.2.3 to A.2.2.23).
 S_BIND_REQUEST = 1            # A.2.2.3, Figure A-2
@@ -152,8 +155,11 @@ def unidata_indication(priority, dest_sap, dest_addr, tx_mode, src_sap, src_addr
     A.2.2.28.1] [transmission mode 7-4 | source SAP 3-0] [source address, 4 bytes] [size of
     U_PDU, two bytes] [U_PDU]. Transmission mode 3 (non-ARQ with errors) would add the error and
     non-received block lists; this server never sends it. The addresses are the raw fields."""
-    if tx_mode == 3:
-        raise SisError("transmission mode 3 (block lists) is not sent here")
+    # A.2.2.28.3 uses 1 or 2 here. Mode 3 requires the unsupported block lists.
+    if tx_mode not in (TX_ARQ, TX_NON_ARQ):
+        raise SisError("unsupported indication transmission mode")
+    if len(updu) > MAX_INDICATION_UPDU:
+        raise SisError("the U_PDU exceeds the indication capacity")
     return frame(bytes([S_UNIDATA_INDICATION, (priority & 0x0F) << 4 | (dest_sap & 0x0F)])
                  + struct.pack(">I", dest_addr & 0xFFFFFFFF)
                  + bytes([(tx_mode & 0x0F) << 4 | (src_sap & 0x0F)])
@@ -216,8 +222,8 @@ def decode(body):
     if t == S_UNIDATA_INDICATION:
         if len(f) < 12:
             raise SisError("S_UNIDATA_INDICATION: shorter than its 13-byte header")
-        if f[5] >> 4 == 3:
-            raise SisError("S_UNIDATA_INDICATION: transmission mode 3 (block lists) is not taken here")
+        if f[5] >> 4 not in (TX_ARQ, TX_NON_ARQ):
+            raise SisError("S_UNIDATA_INDICATION: unsupported transmission mode")
         n = struct.unpack(">H", f[10:12])[0]
         if n != len(f) - 12:
             raise SisError("S_UNIDATA_INDICATION: the U_PDU size disagrees with the primitive's size")
@@ -363,10 +369,9 @@ def peer_refusal(conn, cgroup, proc="/proc"):
 
 MAX_CLIENTS = 4  # per service socket: the core binds two SAPs, one connection each
 READ_BYTES = 65536
-# The most bytes of answers held for one connection whose socket is full. The largest answer is
-# 2061 bytes (a confirm or reject with its copy of a 2048-byte U_PDU), so this is some thirty of
-# them beyond what the socket itself holds. A client over it is not reading: it is dropped.
-OUT_MAX = 65536
+# Allow one maximal primitive plus its five-byte SIS framing header.
+# Keep the slow-reader queue bounded even for large radio indications.
+OUT_MAX = MAX_BODY + HEADER
 
 
 class Client:
@@ -596,11 +601,15 @@ class Server:
         """Received traffic up as S_UNIDATA_INDICATION (A.2.2.21) to the client bound on
         sap on service's socket. Defaults: to the all-stations address as a group address, from
         address 0 and source SAP 0 (not known: a bare burst carries no 5066 header), non-ARQ
-        (docs/live-110a.md, "The indication's fields"). updu over the MTU is not sent. The number of clients written is returned (0: none
-        bound on that SAP), and a log line says each."""
-        if len(updu) > MTU:
+        (docs/live-110a.md, "The indication's fields"). Return the number of clients
+        written, or zero when unbound or a single indication cannot encode it."""
+        if tx_mode not in (TX_ARQ, TX_NON_ARQ):
             self.log("sis-indication", ok=False, service=service, sap=sap, bytes=len(updu),
-                     why=f"the U_PDU is over the MTU of {MTU}")
+                     why="unsupported indication transmission mode")
+            return 0
+        if len(updu) > MAX_INDICATION_UPDU:
+            self.log("sis-indication", ok=False, service=service, sap=sap, bytes=len(updu),
+                     why=f"the U_PDU exceeds the indication capacity of {MAX_INDICATION_UPDU}")
             return 0
         data = unidata_indication(priority, sap, address_field(ALL_STATIONS, True) if dest_addr is None else dest_addr,
                                   tx_mode, src_sap,
