@@ -2,6 +2,32 @@
 
 The link layer owns 2G and 3G ALE codecs and endpoints, link quality, the STANAG 5066 node and simulated channel, SIS, CAS, DTS, ARQ and rate control. Its C++ dependency on [mARScom-modem](https://github.com/Alex-Pennington/mARScom-modem) is header-only. No Phoenix or Greybeard checkout is needed for this build.
 
+## File receiver timestamps
+
+`ale-rx` reports `sample` at the exclusive end of the winning 3,136-sample
+demodulator window, corrected for frequency-shifter delay. Its `t` field
+is the same 8 kHz position rounded to milliseconds. Test loss in the
+half-open interval `[sample - 3136, sample)`. The demodulator estimates
+symbol alignment, so the reported window can differ from generator truth.
+The scanner and engine retain their input-block timing for live cues.
+No search grid, branch selection, hold interval or reply timing changes.
+
+The reader stops at the declared end of the WAV data chunk. A trailing
+metadata chunk cannot produce additional words. An incomplete sample
+or a truncated data chunk fails the command. Discard output on failure.
+
+The short CTest covers these boundaries and raw input shifted by 19 samples. For
+a before/after comparison, pass a reader from Link `576207b3` to the same
+test. It covers four seeds at nominal +26 and −3 dB, hard and soft, three
+loss placements, clean PCM and two block alignments. It checks all fields
+other than time for exact equality, a half-symbol timing tolerance on the
+candidate and whether a 5 ms gap actually overlaps the first word.
+
+```sh
+python3 -IB tests/ale_rx_timing_test.py build/make_ale_wav build/ale-rx \
+  --compare /path/to/prior/ale-rx
+```
+
 ## Build and test offline
 
 Use Linux, CMake 3.20+, a C++20 compiler, Python 3.12 and the modem checkout beside this one. From the link repository run
@@ -12,7 +38,7 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
-The 17 CTests include ALE handshakes, LQA, signal measurements, 3G pipe input, SIS, DTS and two simulated nodes. The optional packet dissection check needs tshark. For longer channel impairment tests run
+The 18 CTests include ALE word timing, handshakes, LQA, signal measurements, 3G pipe input, SIS, DTS and two simulated nodes. The optional packet dissection check needs tshark. For longer channel impairment tests run
 
 ```sh
 export S5066_NODE="$PWD/build/s5066-node" S5066_CHANNEL="$PWD/build/s5066-channel"

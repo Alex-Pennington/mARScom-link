@@ -105,6 +105,9 @@ if(BUILD_TESTING)
 endif()
 if(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME ale_rx_timing COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/ale_rx_timing_test.py"
+    $<TARGET_FILE:make_ale_wav> $<TARGET_FILE:ale-rx>)
   add_test(NAME ale3g_pipe COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/ale3g_pipe_test.py"
     $<TARGET_FILE:ale3g-gen> $<TARGET_FILE:ale3g-decode>)

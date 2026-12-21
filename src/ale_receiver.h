@@ -38,12 +38,15 @@ inline const std::vector<double>& default_offsets() {
 
 class AleReceiver {
 public:
-    // sample: audio sample (8 kHz, from the first sample pushed) at which the word
-    // ended, corrected for the frequency shifter's delay.
+    // Samples are relative to the first input at 8 kHz, corrected for
+    // shifter delay. Live cues retain the end of the input block in which
+    // the word became available. Recordings need the actual decode window.
+    enum class WordTime { InputBlockEnd, DecodeWindowEnd };
     using WordCallback = std::function<void(const ale::ALEWord&, uint64_t sample, double offset_hz)>;
 
-    AleReceiver(const std::vector<double>& offsets, unsigned max_fec, WordCallback cb)
-        : max_fec_(max_fec), cb_(std::move(cb)) {
+    AleReceiver(const std::vector<double>& offsets, unsigned max_fec, WordCallback cb,
+                WordTime time = WordTime::InputBlockEnd)
+        : max_fec_(max_fec), cb_(std::move(cb)), word_time_(time) {
         for (double off : offsets) branches_.push_back(std::make_unique<Branch>(off));
         for (auto& b : branches_) {
             Branch* bp = b.get();
@@ -253,7 +256,10 @@ private:
         for (; k < pending_.size(); ++k) {
             Pending& p = pending_[k];
             if (now != UINT64_MAX && p.sample + HOLD > now) break;
-            uint64_t s = p.sample > FreqShift::DELAY ? p.sample - FreqShift::DELAY : 0;
+            // Keep HOLD on delivery time even when reporting the earlier
+            // demodulator window used for this slot and its measurements.
+            const uint64_t at = word_time_ == WordTime::DecodeWindowEnd ? p.end : p.sample;
+            const uint64_t s = at > FreqShift::DELAY ? at - FreqShift::DELAY : 0;
             measure_signal(p);
             cb_(p.word, s, p.offset_hz);
         }
@@ -274,6 +280,7 @@ private:
 
     unsigned max_fec_;
     WordCallback cb_;
+    WordTime word_time_;
     std::vector<std::unique_ptr<Branch>> branches_;
     std::vector<Pending> pending_;
     std::vector<int16_t> shifted_;
