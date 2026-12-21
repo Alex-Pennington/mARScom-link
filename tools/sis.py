@@ -192,6 +192,8 @@ def decode(body):
     not fit the layout, or a type this server does not take."""
     if not body:
         raise SisError("empty primitive")
+    if len(body) > MAX_BODY:
+        raise SisError("primitive exceeds the two-byte SIS length")
     t, f = body[0], body[1:]
 
     def size(n):

@@ -93,6 +93,14 @@ class Codec(unittest.TestCase):
         self.assertEqual(sis.unidata_indication(2, 3, 0x102, 1, 3, 0x101, HI), want)
         self.assertEqual(sis.decode(want[5:]), {"type": 21, "priority": 2, "dest_sap": 3, "dest_addr": 0x102,
                                                 "tx_mode": 1, "src_sap": 3, "src_addr": 0x101, "updu": HI})
+        # Callers can hand decode() a body directly, without FrameReader.
+        for n in (65522, 65523, 65535):
+            body = want[5:16] + n.to_bytes(2, "big") + bytes(n)
+            if n == 65522:
+                self.assertEqual(sis.decode(body)["updu"], bytes(n))
+            else:
+                with self.assertRaises(sis.SisError):
+                    sis.decode(body)
         # A.2.2.28.3 reserves 0 and 4-15. Mode 3 needs block lists.
         for mode in (0, 3, 4, 15):
             invalid = bytearray(want)
