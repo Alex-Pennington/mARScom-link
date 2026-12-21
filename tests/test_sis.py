@@ -93,12 +93,25 @@ class Codec(unittest.TestCase):
         self.assertEqual(sis.unidata_indication(2, 3, 0x102, 1, 3, 0x101, HI), want)
         self.assertEqual(sis.decode(want[5:]), {"type": 21, "priority": 2, "dest_sap": 3, "dest_addr": 0x102,
                                                 "tx_mode": 1, "src_sap": 3, "src_addr": 0x101, "updu": HI})
-        m3 = bytearray(want)
-        m3[11] = 0x33  # transmission mode 3 carries block lists: refused, as the C++ codec does
-        with self.assertRaises(sis.SisError):
-            sis.decode(bytes(m3[5:]))
-        with self.assertRaises(sis.SisError):
-            sis.unidata_indication(0, 3, 0, 3, 3, 0, HI)
+        # Callers can hand decode() a body directly, without FrameReader.
+        for n in (65522, 65523, 65535):
+            body = want[5:16] + n.to_bytes(2, "big") + bytes(n)
+            if n == 65522:
+                self.assertEqual(sis.decode(body)["updu"], bytes(n))
+            else:
+                with self.assertRaises(sis.SisError):
+                    sis.decode(body)
+        # A.2.2.28.3 reserves 0 and 4-15. Mode 3 needs block lists.
+        for mode in (0, 3, 4, 15):
+            invalid = bytearray(want)
+            invalid[11] = mode << 4 | 3
+            with self.assertRaises(sis.SisError):
+                sis.decode(bytes(invalid[5:]))
+            with self.assertRaises(sis.SisError):
+                sis.unidata_indication(0, 3, 0, mode, 3, 0, HI)
+        for n in (65523, 65536):
+            with self.assertRaises(sis.SisError):
+                sis.unidata_indication(0, 3, 0, 2, 3, 0, bytes(n))
         bad = bytearray(want)
         bad[17] = 0x03
         with self.assertRaises(sis.SisError):
@@ -427,9 +440,26 @@ class Server(unittest.TestCase):
         auto.settimeout(0.2)
         with self.assertRaises(socket.timeout):
             auto.recv(100)  # SAP 14 is not written
-        self.assertEqual(self.srv.indicate("svc-a", 13, bytes(2049)), 0, "over the MTU")
-        self.assertEqual(self.events[-1][1]["why"], "the U_PDU is over the MTU of 2048")
-        self.assertEqual(self.srv.indicate("svc-a", 13, bytes(2048)), 1)
+        # A.2.1.3(6) requires delivery above the request MTU in one indication.
+        # Count the full wire header against the bounded output buffer, too.
+        self.assertEqual(sis.MAX_INDICATION_UPDU, 65522)
+        for n in (2048, 2049, 4096, 65522):
+            data = bytes(i % 251 for i in range(n))
+            self.assertEqual(self.srv.indicate("svc-a", 13, data), 1)
+            reader = sis.FrameReader()
+            while (body := reader.next()) is None:
+                chunk = op.recv(4096)
+                self.assertTrue(chunk)
+                reader.feed(chunk)
+            self.assertEqual(sis.decode(body)["updu"], data)
+            self.assertIsNone(reader.next())
+        for mode in (0, 3, 4, 15):
+            self.assertEqual(self.srv.indicate("svc-a", 13, HI, tx_mode=mode), 0)
+            self.assertIn("unsupported", self.events[-1][1]["why"])
+        self.assertEqual(self.srv.indicate("svc-a", 13, bytes(65523)), 0)
+        self.assertIn("indication capacity", self.events[-1][1]["why"])
+        self.assertEqual(self.srv.indicate("svc-a", 13, HI), 1)
+        self.assertEqual(sis.decode(op.recv(100)[5:])["updu"], HI)
 
     def test_unidata_rejected_by_the_server(self):
         c = self.connect()
