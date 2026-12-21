@@ -149,7 +149,7 @@ int main(int argc, char** argv) {
     }
     if (!raw && !open_wav(f, path)) return 1;
 
-    gale::AleReceiver rx(offsets, max_fec, print_word);
+    gale::AleReceiver rx(offsets, max_fec, print_word, gale::AleReceiver::WordTime::DecodeWindowEnd);
 
     int16_t buf[CHUNK];
     unsigned char bytes[CHUNK * 2];
