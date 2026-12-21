@@ -34,6 +34,31 @@ def decode(decoder, path, audio, soft, raw):
     return [json.loads(line) for line in data.splitlines()]
 
 
+def check_container(decoder, path):
+    # A legal RIFF JUNK chunk can contain arbitrary bytes, even a second
+    # recording. Only the silent data chunk is receiver input.
+    with wave.open(str(path)) as f:
+        call = f.readframes(f.getnframes())
+    with wave.open(str(path), "wb") as f:
+        f.setparams((1, 2, 8000, 0, "NONE", ""))
+        f.writeframes(bytes(16000))
+    silence = path.read_bytes()
+    junk = b"JUNK" + len(call).to_bytes(4, "little") + call
+    body = silence[8:] + junk
+    path.write_bytes(b"RIFF" + len(body).to_bytes(4, "little") + body)
+    if subprocess.check_output([decoder, path], timeout=30):
+        raise AssertionError("decoded a word outside the WAV data chunk")
+    # Odd PCM byte counts, declared data past RIFF and early EOF are failures.
+    for broken in (silence[:-2], silence[:40] + (16002).to_bytes(4, "little") + silence[44:],
+                   silence[:40] + (15999).to_bytes(4, "little") + silence[44:]):
+        path.write_bytes(broken)
+        if subprocess.run([decoder, path], capture_output=True, timeout=30).returncode != 1:
+            raise AssertionError("accepted malformed WAV or crashed")
+    result = subprocess.run([decoder, "--raw", "-"], input=bytes(129), capture_output=True, timeout=30)
+    if result.returncode != 1:
+        raise AssertionError("accepted an incomplete raw sample or crashed")
+
+
 def word_data(rows):
     return [{k: v for k, v in row.items() if k not in ("t", "sample")} for row in rows]
 
@@ -96,4 +121,6 @@ if __name__ == "__main__":
     parser.add_argument("--compare", type=Path, help="also run the extended matrix with this prior ale-rx")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        compare(args.generator, args.decoder, args.compare, Path(tmp) / "call.wav")
+        path = Path(tmp) / "call.wav"
+        compare(args.generator, args.decoder, args.compare, path)
+        check_container(args.decoder, path)

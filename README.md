@@ -12,7 +12,11 @@ symbol alignment, so the reported window can differ from generator truth.
 The scanner and engine retain their input-block timing for live cues.
 No search grid, branch selection, hold interval or reply timing changes.
 
-The short CTest covers WAV input and raw input shifted by 19 samples. For
+The reader stops at the declared end of the WAV data chunk. A trailing
+metadata chunk cannot produce additional words. An incomplete sample
+or a truncated data chunk fails the command. Discard output on failure.
+
+The short CTest covers these boundaries and raw input shifted by 19 samples. For
 a before/after comparison, pass a reader from Link `576207b3` to the same
 test. It covers four seeds at nominal +26 and −3 dB, hard and soft, three
 loss placements, clean PCM and two block alignments. It checks all fields

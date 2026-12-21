@@ -10,6 +10,7 @@
 #include "ale_receiver.h"
 #include "Codec/ale_decoder.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
@@ -51,23 +52,33 @@ size_t read_full(FILE* f, void* buf, size_t n) {
 }
 
 // Skip a RIFF/WAVE header, leaving f at the start of the data chunk.
-bool open_wav(FILE* f, const char* name) {
+bool open_wav(FILE* f, const char* name, uint32_t& data_bytes) {
     unsigned char h[12];
     if (read_full(f, h, 12) != 12 || std::memcmp(h, "RIFF", 4) || std::memcmp(h + 8, "WAVE", 4)) {
         std::fprintf(stderr, "ale-rx: %s: not a RIFF/WAVE file\n", name);
         return false;
     }
+    const uint32_t riff = le32(h + 4);
+    if (riff < 4) return false;
+    uint64_t remaining = riff - 4;  // already consumed WAVE
     bool fmt_ok = false;
     for (;;) {
         unsigned char c[8];
-        if (read_full(f, c, 8) != 8) {
+        if (remaining < 8 || read_full(f, c, 8) != 8) {
             std::fprintf(stderr, "ale-rx: %s: no data chunk\n", name);
             return false;
         }
-        uint32_t len = le32(c + 4);
+        const uint32_t len = le32(c + 4);
+        uint64_t skip = uint64_t(len) + (len & 1);
+        if (skip > remaining - 8) {
+            std::fprintf(stderr, "ale-rx: %s: chunk exceeds RIFF length\n", name);
+            return false;
+        }
+        remaining -= 8 + skip;
         if (!std::memcmp(c, "fmt ", 4)) {
-            std::vector<unsigned char> fmt(len + (len & 1));
-            if (read_full(f, fmt.data(), fmt.size()) != fmt.size() || len < 16) return false;
+            unsigned char fmt[16];
+            if (fmt_ok || len < sizeof fmt || read_full(f, fmt, sizeof fmt) != sizeof fmt) return false;
+            skip -= sizeof fmt;
             uint16_t format = le16(&fmt[0]), ch = le16(&fmt[2]), bits = le16(&fmt[14]);
             uint32_t rate = le32(&fmt[4]);
             if (format != 1 || ch != 1 || bits != 16 || rate != gale::AUDIO_RATE) {
@@ -82,13 +93,19 @@ bool open_wav(FILE* f, const char* name) {
                 std::fprintf(stderr, "ale-rx: %s: data before fmt\n", name);
                 return false;
             }
-            return true;
-        } else {
-            uint32_t skip = len + (len & 1);
-            if (std::fseek(f, skip, SEEK_CUR) != 0) {
-                std::vector<char> junk(skip);
-                if (read_full(f, junk.data(), skip) != skip) return false;
+            if (len & 1) {
+                std::fprintf(stderr, "ale-rx: %s: incomplete PCM sample\n", name);
+                return false;
             }
+            data_bytes = len;
+            return true;
+        }
+        // Skip unknown chunks or extra fmt fields, including RIFF padding.
+        unsigned char junk[4096];
+        while (skip) {
+            const size_t n = std::min<uint64_t>(skip, sizeof junk);
+            if (read_full(f, junk, n) != n) return false;
+            skip -= n;
         }
     }
 }
@@ -147,15 +164,24 @@ int main(int argc, char** argv) {
         raw = true;
         path = "stdin";
     }
-    if (!raw && !open_wav(f, path)) return 1;
+    uint32_t remaining = 0;
+    if (!raw && !open_wav(f, path, remaining)) return 1;
 
     gale::AleReceiver rx(offsets, max_fec, print_word, gale::AleReceiver::WordTime::DecodeWindowEnd);
 
     int16_t buf[CHUNK];
     unsigned char bytes[CHUNK * 2];
     for (;;) {
-        size_t n = read_full(f, bytes, sizeof bytes) / 2;
-        if (n == 0) break;
+        // A WAV can have additional non-audio chunks after the PCM.
+        const size_t want = raw ? sizeof bytes : std::min<size_t>(remaining, sizeof bytes);
+        const size_t got = read_full(f, bytes, want);
+        if ((got & 1) || (!raw && got != want)) {
+            std::fprintf(stderr, "ale-rx: %s: incomplete audio data\n", path);
+            return 1;
+        }
+        if (!got) break;
+        if (!raw) remaining -= got;
+        const size_t n = got / 2;
         for (size_t i = 0; i < n; ++i)
             buf[i] = static_cast<int16_t>(le16(bytes + 2 * i));
         rx.push(buf, static_cast<uint32_t>(n));
