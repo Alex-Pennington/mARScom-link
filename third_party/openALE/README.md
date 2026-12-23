@@ -67,3 +67,7 @@ Changed files (each change marked `greybeard-ale:` in the code):
   -2 dB and 0.86 at -9 dB; false candidates passing the other two terms reached 0.89.
   0.70 left false words at -2 and -4 dB (one noise window at 0.707); 0.80 lost more
   words at -9 dB than 0.75.
+- `src/Modem/ale2g_modem.cpp`, `include/Modem/ale2g_modem.h` — `symbol_from_block()` runs its eight Goertzel
+  filters side by side (`goertzel_tones()`), with the coefficients computed once. Each tone's powers are bit for
+  bit those of `goertzel_power()` (`tests/ale_goertzel_test.cpp`). On a Raspberry Pi 4 `ale-rx` takes 18.0 s for
+  38.9 s of audio (was 68.0 s) (#9).

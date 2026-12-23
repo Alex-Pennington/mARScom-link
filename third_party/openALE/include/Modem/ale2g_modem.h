@@ -348,6 +348,9 @@ private:
     // 64-sample symbol).
     static float   goertzel_power(const int16_t* block, float freq_hz,
                                   uint32_t M = SAMPLES_PER_SYMBOL);
+    // greybeard-ale: goertzel_power() of one symbol at each ALE tone, by tone rank (0-7), in one pass.
+    static void    goertzel_tones(const int16_t* block, float* power);
+    friend struct GoertzelTonesTest;  // tests/ale_goertzel_test.cpp
     static uint8_t symbol_from_block(const int16_t* block, float& sinad_db_out,
                                      float& win_power_out, double& total_energy,
                                      double& residual_energy, float* tone_powers_out = nullptr);

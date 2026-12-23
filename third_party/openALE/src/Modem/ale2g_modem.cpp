@@ -12,6 +12,7 @@
  *   - silence-gap detection → tracker_.on_silence_gap()
  *
  * Decode math (Goertzel, SINAD measurement) unchanged.
+ * greybeard-ale: symbol_from_block() runs its eight Goertzel filters side by side (goertzel_tones()).
  */
 
 #include "Modem/ale2g_modem.h"
@@ -20,6 +21,7 @@
 #include "FEC/ale_fec_codec.h"
 #include "FEC/golay.h"
 #include "PAL/logger.h"
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -257,6 +259,33 @@ float Demodulator::goertzel_power(const int16_t* block, float freq_hz, uint32_t 
     return q1 * q1 + q2 * q2 - coeff * q1 * q2;
 }
 
+// greybeard-ale: goertzel_power() over one symbol for all eight tones in one pass. The same float operations in
+// the same order for each tone, so the same powers. Side by side the tones fill SIMD registers; one after
+// another each step waits for the last, and a Pi 4 could not decode one channel in real time.
+void Demodulator::goertzel_tones(const int16_t* block, float* power)
+{
+    static const std::array<float, NUM_TONES> coeff = [] {
+        std::array<float, NUM_TONES> c{};
+        for (uint8_t r = 0; r < NUM_TONES; ++r) {
+            const float w = 2.0f * static_cast<float>(M_PI) * static_cast<float>(TONE_FREQS_HZ[r]) / 8000.0f;
+            c[r] = 2.0f * std::cos(w);
+        }
+        return c;
+    }();
+    float c[NUM_TONES], q1[NUM_TONES] = {}, q2[NUM_TONES] = {};
+    for (uint8_t r = 0; r < NUM_TONES; ++r) c[r] = coeff[r];
+    for (uint32_t n = 0; n < SAMPLES_PER_SYMBOL; ++n) {
+        const float x = static_cast<float>(block[n]);
+        for (uint32_t r = 0; r < NUM_TONES; ++r) {
+            const float q0 = c[r] * q1[r] - q2[r] + x;
+            q2[r] = q1[r];
+            q1[r] = q0;
+        }
+    }
+    for (uint32_t r = 0; r < NUM_TONES; ++r)
+        power[r] = q1[r] * q1[r] + q2[r] * q2[r] - c[r] * q1[r] * q2[r];
+}
+
 uint8_t Demodulator::symbol_from_block(const int16_t* block, float& sinad_db_out,
                                        float& win_power_out, double& total_energy,
                                        double& residual_energy, float* tone_powers_out)
@@ -264,8 +293,10 @@ uint8_t Demodulator::symbol_from_block(const int16_t* block, float& sinad_db_out
     // Symbol decision (A.5.2.6.3): winning tone = largest Goertzel power.
     float best = -1.0f;
     uint8_t rank = 0;
+    float power[NUM_TONES];
+    goertzel_tones(block, power);
     for (uint8_t r = 0; r < NUM_TONES; ++r) {
-        const float p = goertzel_power(block, static_cast<float>(TONE_FREQS_HZ[r]));
+        const float p = power[r];
         if (tone_powers_out) tone_powers_out[FREQ_TO_SYMBOL[r]] = p;  // indexed by symbol value
         if (p > best) { best = p; rank = r; }
     }
