@@ -57,3 +57,7 @@ Station adapters such as ale_ctl.py and arq_ctl.py still need the host's service
 ## Source and license
 
 Extracted from [greybeard-ale-public at 9e790b61](https://github.com/Alex-Pennington/greybeard-ale-public/tree/9e790b613d5d88330b50681082e6b70f83ca57d8) with unchanged src, tests, tools and third_party paths. See [GPLv3](LICENSE) and the [openALE provenance](third_party/openALE/README.md) including the [MIT notice](third_party/openALE/LICENSE) and GPL Golay table.
+
+## Checks on a pull request
+
+Every pull request and push to main starts the `suite` workflow. It assembles the suite from the index pins with your commit in place of this repository's pin, and runs what `tools/harness.py select` picks for the changed paths. Link changes always run the station ctest and the 5066 units. A check that fails runs again on the base commit: only a failure the base does not have turns the run red, and the others are listed by name as KNOWN. A change that needs a second repository names it in the pull request body, for example `Suite-With: mARScom-contracts@pull/12`. To run one part by hand, see [Pull requests in the harness guide](https://github.com/Alex-Pennington/mARScom-station/blob/main/docs/harness.md#pull-requests).

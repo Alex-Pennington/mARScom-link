@@ -1,0 +1,17 @@
+# The suite harness, on every pull request and push to main. The workflow is in the index repository.
+name: suite
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: suite-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+jobs:
+  suite:
+    uses: Alex-Pennington/mARScom/.github/workflows/suite.yml@ci/harness-on-pr-1226
+    with:
+      repo: link
+      index-ref: ci/harness-on-pr-1226
