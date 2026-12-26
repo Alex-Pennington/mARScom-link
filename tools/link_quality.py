@@ -52,7 +52,9 @@ def lines_in(text):
 
 
 # The station side: one python3 -I script, run on the station (locally when this host is that station). It reads only:
-#   versions      -> the two commits from the current deploy manifest
+#   versions      -> the two commits: on a station with installed.record, from the release receipt it was installed
+#                    from (station pins checked against the receipt and the record, else an error); else from the
+#                    current deploy manifest
 #   mark          -> {"t", "key_used", "payloads", "orders", "ale_called", "ale_levels"}: gale-key's last key timestamp, the 857Draws
 #                    unit's orders, the called-side ALE outcomes and the ALE frames measured (the controller's status)
 #   arq T0 T1     -> live-burst, arq-withheld and arq-frame-done records in the exchange
@@ -60,7 +62,7 @@ def lines_in(text):
 #   window T0 T1  -> {"bursts", "carriers", "gate"}: the live decoder's events in [T0, T1] and the modem's
 #                    quality-gate lines for the rejected bursts, plus an optional zero-byte gale-rx live_miss
 STATION_PY = r'''
-import datetime, glob, json, os, socket, sys, time
+import datetime, glob, hashlib, json, os, socket, sys, time
 mode = sys.argv[1]
 home = os.path.expanduser("~/greybeard-ale")
 
@@ -87,7 +89,30 @@ def tail(path, n):
         f.seek(max(0, size - n))
         return f.read().decode("utf-8", "replace").splitlines()
 
+def installed_versions(record):
+    # Never guess: any doubt about the receipt exits with an error, and no commit is answered.
+    index = os.path.expanduser("~/.local/share/marscom-install/src/mARScom")
+    try:
+        with open(record) as f:
+            installed = [ln.split()[1:] for ln in f if ln.startswith("pin ")]
+        with open(os.path.join(index, "station-candidate.json"), "rb") as f:
+            receipt = json.load(f)
+        with open(os.path.join(index, "station-pins.txt"), "rb") as f:
+            raw = f.read()
+        if hashlib.sha256(raw).hexdigest() != receipt["station-pins.txt"]:
+            raise ValueError("station-pins.txt is not the one the receipt names")
+        pins = dict(ln.split() for ln in raw.decode().splitlines() if ln.strip())
+        if not installed or any(len(p) != 2 or pins.get(p[0]) != p[1] for p in installed):
+            raise ValueError("its pin lines are not those of station-pins.txt")
+        return {"ale": receipt["commit"], "core": receipt["core_commit"]}
+    except (OSError, ValueError, KeyError, TypeError) as ex:
+        sys.exit(f"installed.record: no release receipt for this install: {type(ex).__name__}: {ex}")
+
 if mode == "versions":
+    record = os.path.expanduser("~/.local/state/marscom-install/installed.record")
+    if os.path.exists(record):
+        print(json.dumps(installed_versions(record)))
+        sys.exit(0)
     with open("/var/lib/greybeard-ale/deploy-manifest.json") as f:
         checkouts = json.load(f)["checkouts"]
     print(json.dumps({"ale": checkouts["greybeard-ale"]["commit"],
