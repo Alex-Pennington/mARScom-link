@@ -40,6 +40,7 @@ import sys
 import threading
 import time
 
+import services
 from services import ale_slot_fits, ALE_FOLLOW_ON_MODE, ALE_WAVEFORM, AQC_ALE_WAVEFORM
 
 try:
@@ -532,7 +533,7 @@ class Manager:
         if table is None:
             return f"no table for service `{svc}`"
         if ALE_WAVEFORM not in (table["radio"].get("waveforms") or []):
-            return f"service {svc} does not list ale among its waveforms (its table)"
+            return f"service {services.shown(svc)} does not list ale among its waveforms (its table)"
         return address_of(table, self.r.local_dir())[1]
 
     def wanted(self):
@@ -804,7 +805,7 @@ class Manager:
         if kind == "automatic" and not self.outbox():
             return "only an operator may place an ALE call without an outbox"
         if kind == "automatic" and self.link_mode(svc) is None:
-            return (f"no standing grant for service {svc} that covers a call: an automatic claim keys under one, "
+            return (f"no standing grant for service {services.shown(svc)} that covers a call: an automatic claim keys under one, "
                     f"and the {ANSWER_MODE} grant covers only the answer to a call")
         return None
 
@@ -927,7 +928,7 @@ class Manager:
         svc = c["service"]
         table = self.r.tables.get(svc)
         label = c.get("channel") or (not c.get("call") and self.lqa_channel(c, table)) or self.r.send_channel(svc)
-        row, why = self.r.channel_of(svc, label) if label else (None, f"no channel for service {svc}")
+        row, why = self.r.channel_of(svc, label) if label else (None, f"no channel for service {services.shown(svc)}")
         if why is None:
             why = self.channel_refusal(row, c.get("generation", self.default_generation()))
         if why is None:
@@ -1328,7 +1329,7 @@ class Manager:
                     or not (self.called_link(c, peer) or ending)):
                 return "the answer grant can terminate only its own established called link"
             if ANSWER_MODE not in self.r.grants.get(c["service"], ()):
-                return f"no standing grant for {ANSWER_MODE} in service {c['service']}"
+                return f"no standing grant for {ANSWER_MODE} in service {services.shown(c['service'])}"
             return None
         if state != "responding":
             return (f"the {ANSWER_MODE} grant covers only the answer to a call to this station's own address: "
@@ -1352,14 +1353,14 @@ class Manager:
         svc = self.proc.service
         table = self.r.tables.get(svc)
         if ANSWER_MODE not in self.r.grants.get(svc, ()):
-            return None, f"no standing grant for {ANSWER_MODE} in service {svc}: the operator turns ALE answers on with a y"
+            return None, f"no standing grant for {ANSWER_MODE} in service {services.shown(svc)}: the operator turns ALE answers on with a y"
         name = self.radio()[0]
         held = self.r.claims.get(name)
         if held is not None:
-            return None, f"the radio is claimed by a {held['service']} {held['kind']} claim"
+            return None, f"the radio is claimed by a {services.shown(held['service'])} {held['kind']} claim"
         at = self.r.at or {}
         if at.get("service") != svc:
-            return None, f"the radio is not on a {svc} channel"
+            return None, f"the radio is not on a {services.shown(svc)} channel"
         row, why = self.r.channel_of(svc, at.get("channel"))
         if why:
             return None, why

@@ -78,6 +78,8 @@ import signal
 import threading
 import time
 
+import services
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 try:
     import sis
@@ -1183,7 +1185,7 @@ class Manager:
             if peer.upper() not in peers:
                 return None, None, None, "the linked station has no 5066 node address in the peer map"
             return peer, peers[peer.upper()], c, l.get("role")
-        return None, None, None, f"no ALE link is up in {svc}: an ARQ frame goes only on a link"
+        return None, None, None, f"no ALE link is up in {services.shown(svc)}: an ARQ frame goes only on a link"
 
     def link_watch(self):
         """Each pass of the loop. A physical link whose ALE link has ended (or whose claim is not the link's now) is
@@ -1462,14 +1464,14 @@ class Manager:
                 return False, None, None, f"no unique standing mode for this automatic send in {svc}", frames
             mode = next(iter(modes))
             if mode not in grants:
-                return False, None, None, f"no standing grant for {mode} in service {svc}", frames
+                return False, None, None, f"no standing grant for {mode} in service {services.shown(svc)}", frames
             return True, "automatic", mode, "", frames
         if role != "called":
             return True, "local", None, "", frames
         if OPERATOR in kinds:
             return True, "local", None, "", frames
         if "ale" not in grants:
-            return False, None, None, f"no ale grant in {svc}: the station does not answer", frames
+            return False, None, None, f"no ale grant in {services.shown(svc)}: the station does not answer", frames
         heard = self.heard_from.get(peer)
         if heard is None or time.monotonic() - heard > ANSWER_IDLE_S:
             return False, None, None, f"nothing from the linked station in {ANSWER_IDLE_S:g} s: the link's grant " \
@@ -1810,7 +1812,7 @@ class Manager:
         if not self.program():
             return rej, "this station runs no 5066 node (s5066-node is not set): no ARQ"
         if self.proc_key is None or self.proc_key[0] != svc:
-            return rej, f"no 5066 node runs in {svc}: {self.why or 'not started'}"
+            return rej, f"no 5066 node runs in {services.shown(svc)}: {self.why or 'not started'}"
         if not self.ready():
             return rej, "the 5066 node is starting: its SIS is not bound yet"
         peer, paddr, c, role = self.link()
@@ -1824,7 +1826,7 @@ class Manager:
         if kind == "automatic":
             mode = req.get("standing")
             if not mode or mode not in self.r.grants.get(svc, ()):
-                return sis.UD_REJ_UNKNOWN, f"no exact standing grant for automatic ARQ in {svc}"
+                return sis.UD_REJ_UNKNOWN, f"no exact standing grant for automatic ARQ in {services.shown(svc)}"
             if self.automatic_modes(svc) - {mode}:
                 return sis.UD_REJ_UNKNOWN, f"another standing mode has an ARQ send in progress in {svc}"
         sap = int(self.r.conf["sap-operator" if kind == "operator" else "sap-automatic"])
