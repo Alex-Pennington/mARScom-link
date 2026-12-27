@@ -1283,9 +1283,82 @@ static void test_star_group() {
     transmit(late,end+31*al::TW);
     late.tick(end+187*al::TW);
     CHECK(late.state()==al::Controller::Hs::WAIT_ACK, "wait through Twan max");
-    late.tick(end+188*al::TW);
+    // Twan bounds the acknowledgment's start; its first word ends a Trw later.
+    late.tick(end+188*al::TW+al::TRW+late.config().end_ms+1);
     CHECK(!late.scan_paused(), "resume scanning at Twan max");
     CHECK(caller.linked("AAA") && caller.linked("CCCCCC") && caller.links().size()==2, "caller links");
+}
+
+// The words of a frame that goes on the air at `air`, each given at its end, with the station's
+// clock running from `from` as the driver runs it.
+static void hear(al::Controller& c, const Words& w, double from, double air) {
+    size_t i = 0;
+    for (double t = from; t < air + (w.size() + 3)*al::TRW; t += 10) {
+        for (; i < w.size() && air + (i + 1)*al::TRW <= t; ++i) {
+            const double end = air + (i + 1)*al::TRW;
+            c.on_word({P(w[i] >> 21), w[i] & 0x1fffff, true, false, 48, 0, 20, end}, end);
+        }
+        c.tick(t);
+    }
+}
+
+// A.5.5.4.1: a group call with the key delays of stations with radio heads, the caller named in
+// its own group (its slot stays empty). The called stations take an acknowledgment that starts
+// within Twan = Twrn + 2 Trw, and give up when none does.
+static void test_group_ack_timing() {
+    constexpr double CALL_KEY = 593, REPLY_KEY = 379;  // ms from the order to the audio
+    struct Case { const char* caller; std::vector<std::string> called; };
+    for (const Case& k : {Case{"CCCCCC", {"GGGGGG"}}, Case{"CCC", {"GGG"}},
+                          Case{"CCCCCC", {"GGGGGG", "HHHHHH"}}, Case{"CCC", {"GGG", "HHH", "JJJ"}}}) {
+        // ack_late: ms from Twrn to the acknowledgment's audio; below 0: no acknowledgment.
+        for (double ack_late : {0.0, CALL_KEY, al::TDRW - 1, al::TDRW + 20, -1.0}) {
+            std::string target = k.caller;
+            al::Members list{k.caller};
+            for (auto& m : k.called) { target += "," + m; list.push_back(m); }
+            al::Controller caller(config(k.caller));
+            CHECK(caller.link_many(target, 0), "group %s", target.c_str());
+            caller.tick(4000);
+            auto call = caller.take_tx(4000);
+            if (!call) { CHECK(false, "group call"); return; }
+            const double air = 4000 + CALL_KEY, end = air + call->size()*al::TRW;
+            caller.on_tx_done(end);
+            const auto edges = al::slot_edges(al::CallKind::group, list, k.caller, true);
+            const double twrn = end + edges.back(), twan = twrn + al::TDRW;
+            std::vector<std::unique_ptr<al::Controller>> called;
+            std::vector<double> sent;
+            for (size_t n = 0; n < k.called.size(); ++n) {
+                called.push_back(std::make_unique<al::Controller>(config(k.called[n])));
+                auto& r = *called.back();
+                deliver(r, *call, air);
+                // Reverse order of the list: the last named answers in slot 1.
+                const double due = end + edges[k.called.size() - n];
+                r.tick(due);
+                auto reply = r.take_tx(due);
+                if (!reply) { CHECK(false, "slotted response %s", k.called[n].c_str()); return; }
+                sent.push_back(due + REPLY_KEY + reply->size()*al::TRW);
+                r.on_tx_done(sent.back());
+                hear(caller, *reply, due, due + REPLY_KEY);
+            }
+            caller.tick(twrn - 1);
+            CHECK(!caller.take_tx(twrn - 1), "the caller waits through Twrn");
+            caller.tick(twrn);
+            auto ack = caller.take_tx(twrn);
+            if (!ack) { CHECK(false, "acknowledgment %s", target.c_str()); return; }
+            for (size_t n = 0; n < called.size(); ++n) {
+                auto& r = *called[n];
+                const bool in_time = ack_late >= 0 && ack_late <= al::TDRW;
+                if (ack_late >= 0) hear(r, *ack, sent[n], twrn + ack_late);
+                else {
+                    r.tick(twan);
+                    CHECK(r.state() == al::Controller::Hs::WAIT_ACK, "an acknowledgment may still start at Twan");
+                    r.tick(twan + al::TRW + r.config().end_ms);
+                    CHECK(r.state() == al::Controller::Hs::NONE, "gives up after Twan");
+                }
+                CHECK(r.linked(k.caller) == in_time, "%s, %s, acknowledgment %.0f ms after Twrn: linked %d",
+                      target.c_str(), k.called[n].c_str(), ack_late, int(r.linked(k.caller)));
+            }
+        }
+    }
 }
 
 static void test_allcall() {
@@ -1370,7 +1443,7 @@ static void test_anycall() {
         if (lost) {
             caller.tick(t);
             CHECK(!caller.take_tx(t), "nothing decoded, no ACK");
-            r.tick(t+al::TDRW+1);
+            r.tick(t+al::TDRW+al::TRW+r.config().end_ms+1);
         } else {
             deliver(caller, reply, *due);
             auto ack = transmit(caller,t);
@@ -1419,6 +1492,7 @@ int main(int argc, char** argv) {
         return failures != 0;
     }
     test_star_group();
+    test_group_ack_timing();
     test_allcall();
     test_anycall();
     test_collective_audio();

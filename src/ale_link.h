@@ -1237,9 +1237,9 @@ public:
                 break;
             case Hs::WAIT_RESPONSE:
             case Hs::WAIT_ACK:
-                if (now >= receive_deadline(deadline_)) {
+                if (now >= receive_deadline(wait_expiry())) {
                     // A frame that began in time is read to its end.
-                    if (!frame_.empty() && first_valid_end() <= deadline_) break;
+                    if (!frame_.empty() && first_valid_end() <= first_word_limit()) break;
                     on_wait_expired(now);
                 }
                 break;
@@ -1292,8 +1292,8 @@ public:
         }
         if (hs_ == Hs::LBT) take(std::max(last_busy_ + cfg_.twt_ms, lbt_not_before_));
         if ((hs_ == Hs::WAIT_RESPONSE || hs_ == Hs::WAIT_ACK) &&
-            (frame_.empty() || first_valid_end() > deadline_))
-            take(receive_deadline(deadline_));
+            (frame_.empty() || first_valid_end() > first_word_limit()))
+            take(receive_deadline(wait_expiry()));
         if (hs_ == Hs::CHANNEL_WAIT && !channel_reply_pending()) take(receive_deadline(deadline_));
         if (hs_ == Hs::CHANNEL_DECIDE ||
             (!tx_out_ && (hs_ == Hs::CHANNEL_TX || hs_ == Hs::CHANNEL_REPLY_TX)))
@@ -1343,6 +1343,17 @@ private:
     double receive_deadline(double end) const {
         return heard_ < 0 || heard_ >= end ? end : end + FEED_STALL_MS;
     }
+
+    // A called station of a slotted call (group, AnyCall). MIL-STD-188-141B A.5.5.4.1: Twan =
+    // Twrn + 2 Trw, and the station gives up "[s]hould that timer expire before the start of an
+    // acknowledgment". deadline_ is Twan, so it bounds the acknowledgment's start: its first word
+    // may end a Trw later, and only then, plus end_ms, is it known that none started. The caller
+    // orders the acknowledgment at Twrn, and its radio's key delay comes out of the 2 Trw.
+    bool slotted_ack_wait() const { return hs_ == Hs::WAIT_ACK && kind_ != CallKind::individual; }
+    // The latest a frame's first word may end and still answer the wait.
+    double first_word_limit() const { return slotted_ack_wait() ? deadline_ + TRW : deadline_; }
+    // When the wait is over with no such word.
+    double wait_expiry() const { return slotted_ack_wait() ? deadline_ + TRW + cfg_.end_ms : deadline_; }
 
     // A complete INLINK reply may still be waiting out the PSK tail and
     // decoder allowance. finish_frame checks the original last-word deadline.
@@ -1802,7 +1813,7 @@ private:
         }
         const bool to_me = std::find(f.to.begin(), f.to.end(), cfg_.self) != f.to.end();
         if (!has_aqc && hs_ == Hs::WAIT_ACK && kind_ != CallKind::individual) {
-            if (f.from != hs_peer_ || f.t_first_end > deadline_ || f.to.empty() ||
+            if (f.from != hs_peer_ || f.t_first_end > first_word_limit() || f.to.empty() ||
                 !std::all_of(f.to.begin(), f.to.end(), individual)) return;
             if (!to_me || f.concl == PreambleType::TWAS) {
                 abort_hs("not linked by group acknowledgment", now);
@@ -1872,7 +1883,7 @@ private:
         }
         if (hs_ == Hs::WAIT_ACK && f.from == hs_peer_ && has_aqc == hs_aqc_ &&
             (!has_aqc || f.aqc_kind == aqc::UnitKind::conclusion)) {
-            if (f.t_first_end <= deadline_) {
+            if (f.t_first_end <= first_word_limit()) {
                 const std::string p = hs_peer_;
                 if (f.concl == PreambleType::TWAS) {
                     if (hs_poll_reply_ && f.has_lqa && !f.lqa_ka1 && f.their_lqa.ber != 31 && peer_lqa_rx_.ber != 31)
