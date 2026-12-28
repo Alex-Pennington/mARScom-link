@@ -313,7 +313,7 @@ class ReplyKeysInItsSlot(unittest.TestCase):
 
 class TheListenIsLogged(unittest.TestCase):
     def test_rlsu_clear_carries_the_listen_s_span_its_highest_block_and_the_threshold(self):
-        go, e, m, events, end = run_reply(self, lambda i: NOISE + (6.0 if i == 10 else 0.0))
+        go, e, m, events, end = run_reply(self, lambda i: NOISE + (6.0 if i in (8, 9, 10) else 0.0))
         lines = [ln for ln in e.client.lines if ln.startswith("RLSU_CLEAR ")]
         self.assertTrue(lines)
         self.assertRegex(lines[-1], r"^RLSU_CLEAR \d+ until=\d+\.\d{6} quiet_since=(-|\d+\.\d{6}) "
@@ -321,7 +321,7 @@ class TheListenIsLogged(unittest.TestCase):
         listen = m.rlsu_listen(e.frame["number"])
         self.assertEqual(listen["max_dbfs"], NOISE + 6.0, "the 0.44 s block over the threshold")
         self.assertEqual(listen["busy_dbfs"], BUSY)
-        self.assertFalse(listen["clear"], "a block over the threshold 0.44 s after the end: outside the call tail")
+        self.assertFalse(listen["clear"], "three blocks over the threshold, the last 0.44 s after the end")
         self.assertAlmostEqual(listen["quiet_since_ms"], 440.0, delta=0.2)
         self.assertAlmostEqual(listen["quiet_end_ms"], 880.0, delta=0.2)
         self.assertIsNone(listen["until_ms"])
@@ -470,14 +470,23 @@ class BusyListenSendsContinue(unittest.TestCase):
         self.assertFalse(m.rlsu_busy(e.frame["number"]) if "alt" in m.frames[e.frame["number"]] else False)
 
     def test_call_tail_is_release_plus_one_receive_block(self):
-        e = endpoint(self)
-        end = 100.0
-        e.quiet_end = end + 0.84
-        e.levels.append((end + 0.80, e.quiet_end, NOISE))
-        for delay, busy in ((0.032 + BLOCK / RATE, False), (0.073, True)):
-            e.quiet_since = end + delay
-            self.assertEqual(e.listen_verdict(end, e.quiet_end), (True, busy))
-            self.assertEqual("until=0.000000 " in e.listen_line(end, e.quiet_end), busy)
+        # Blocks that end within the tail are the call's own, however loud. The same blocks 1 ms later are traffic.
+        tail = 0.032 + BLOCK / RATE
+        for late, busy in ((0.0, False), (0.001, True)):
+            with self.subTest(late=late):
+                e = endpoint(self)
+                e.clock = lambda sample: sample / RATE
+                first = 100.0 + tail + late - 3 * 0.040   # the third loud block ends at 100 + tail + late
+                for n in range(3 + 20):
+                    stop = first + (n + 1) * 0.040
+                    e.receive({"level_dbfs": NOISE + 20 if n < 3 else NOISE, "end_sample": round(stop * RATE),
+                               "samples": BLOCK})
+                # Only the third block can end after the tail: two more loud blocks make it decide.
+                for k in (10, 11):
+                    start, stop, _level = e.levels[k]
+                    e.levels[k] = (start, stop, BUSY)
+                self.assertEqual(e.listen_verdict(100.0, stop), (True, busy))
+                self.assertEqual("until=0.000000 " in e.listen_line(100.0, stop), busy)
 
     def test_a_busy_listen_reads_busy_and_final(self):
         go, e, m, events, end = run_reply(self, NOISE + 4.5)
@@ -556,6 +565,68 @@ class BusyListenSendsContinue(unittest.TestCase):
                "command": 1, "argument": 3}
         e.receive({"verdict": "pass", "pdu": pdu, "start_sample": 100.92, "end_sample": 101.5})
         self.assertEqual(e.linked["role"], "caller")
+
+
+class TheListenTakesItsBlocksTogether(unittest.TestCase):
+    """§C.4.6.1.2: a channel with only noise reads occupied in less than 1 percent. One or two blocks of the listen at
+    the threshold are noise; three are traffic."""
+
+    def verdict(self, floor):
+        """The endpoint after a call and 0.9 s of blocks at floor(index): (busy, endpoint, call end)."""
+        e = endpoint(self)
+        s = Stream(e, 1000.0)
+        s.blocks(1.0, NOISE)
+        end = s.at()
+        s.blocks(0.92, floor)
+        final, busy = e.listen_verdict(end, s.at())
+        self.assertTrue(final)
+        self.assertEqual("until=0.000000 " in e.listen_line(end, s.at()), busy)
+        return busy, e, end
+
+    def test_one_or_two_blocks_over_the_threshold_read_clear(self):
+        for over in ((10,), (3, 15), (1, 2)):
+            with self.subTest(over=over):
+                self.assertFalse(self.verdict(lambda i: BUSY + 0.1 if i in over else NOISE)[0])
+
+    def test_one_block_over_the_threshold_keys_commence(self):
+        go, e, m, _events, _end = run_reply(self, lambda i: BUSY + 0.1 if i == 10 else NOISE)
+        self.assertTrue(go)
+        self.assertIs(m.rlsu_listen(e.frame["number"])["busy"], False)
+
+    def test_three_blocks_over_the_threshold_read_occupied_together_or_apart(self):
+        for over in ((3, 4, 5), (2, 9, 17)):
+            with self.subTest(over=over):
+                self.assertTrue(self.verdict(lambda i: BUSY if i in over else NOISE)[0])
+
+    def test_a_signal_through_the_listen_reads_occupied(self):
+        self.assertTrue(self.verdict(NOISE + 6)[0])
+
+    def test_a_signal_that_starts_or_ends_in_the_listen_reads_occupied(self):
+        self.assertTrue(self.verdict(lambda i: NOISE + 6 if i >= 10 else NOISE)[0], "starts half way")
+        self.assertTrue(self.verdict(lambda i: NOISE + 6 if i < 10 else NOISE)[0], "ends half way")
+
+    def test_a_block_without_a_time_leaves_the_listen_occupied(self):
+        e = endpoint(self)
+        s = Stream(e, 1000.0)
+        s.blocks(1.0, NOISE)
+        end = s.at()
+        s.blocks(0.2, NOISE)
+        clock, e.clock = e.clock, lambda sample: None
+        s.blocks(0.04, NOISE)
+        e.clock = clock
+        s.blocks(0.68, NOISE)
+        self.assertEqual(e.listen_verdict(end, s.at()), (True, True))
+
+    def test_the_listen_is_decided_once(self):
+        go, e, m, _events, end = run_reply(self, NOISE)
+        self.assertIs(e.frame["busy"], False)
+        later = e.listen_line(end, end + 0.95)
+        for n, (start, stop, _level) in enumerate(e.levels):
+            if start >= end + 0.2:
+                e.levels[n] = (start, stop, NOISE + 20)
+        self.assertTrue(e.listen_verdict(end, end + 0.95)[1], "the blocks now read occupied")
+        self.assertIn(" busy=0 final=1", later)
+        self.assertIn(" busy=0 final=1", e.listen_line(end, end + 0.95))
 
 
 class Coexistence(unittest.TestCase):

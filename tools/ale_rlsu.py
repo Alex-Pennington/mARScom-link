@@ -47,6 +47,10 @@ BW0_READ_BLOCK_S = 0.040
 # quiet block can start one receive block later (src/ale3g_decode.cpp:1113), so 32 + 40 = 72 ms.
 CALL_TAIL_S = 0.032 + BW0_READ_BLOCK_S
 CALL_MARGIN_DB = 4.0  # ale-link --busy-db default (docs/ale-link.md)
+# The traffic listen reads occupied when this many of its blocks reach --busy-dbfs, in any order. §C.4.6.1.2: a channel
+# with only AWGN reads occupied in less than 1 percent, and one block of the listen's 17 or 18 does that too often.
+# Three keeps the table C-II and table A-I rows that one block met (measured on made audio, mARScom-link issue 22).
+LISTEN_BUSY_BLOCKS = 3
 # Without --prepare-reply (a radio head), the answer is ordered no earlier than the traffic listen has run to within one
 # read block of TRAFFIC_LISTEN_S after the call's end (tick), whatever it read, and its audio must start by REPLY_MAX_S.
 # The order lead can be at most the difference; past it the reply can never start inside its window. With
@@ -86,6 +90,7 @@ class Endpoint:
         self.scan = None
         self.quiet_since = None
         self.quiet_end = None
+        self.timed_since = None  # start of the blocks timed without a break
         self.local_tx = False
         self.learn_after = 0.0
         self.call_busy = args.busy_dbfs
@@ -244,7 +249,11 @@ class Endpoint:
     def receive(self, record):
         if "level_dbfs" in record:
             end = self.clock(record["end_sample"])
-            if end is not None:
+            if end is None:
+                self.timed_since = None
+            else:
+                if self.timed_since is None:
+                    self.timed_since = end - record["samples"] / self.args.rate
                 self.levels.append((end - record["samples"] / self.args.rate, end, record["level_dbfs"]))
                 while self.levels and self.levels[0][1] < end - LEVELS_KEPT_S:
                     self.levels.popleft()
@@ -324,18 +333,26 @@ class Endpoint:
         got = [level for start, _stop, level in self.levels if end <= start < end + LISTEN_REPORT_S]
         return max(got) if got else None
 
+    def listen_busy(self, end):
+        """True when the blocks heard of the traffic listen after the call that ended at end read occupied:
+        LISTEN_BUSY_BLOCKS of them at --busy-dbfs or over, or the timed blocks do not reach back to within CALL_TAIL_S
+        of the end. A block that ends within CALL_TAIL_S is the call's own tail. The listen's blocks are those that
+        start before ORDER_LISTEN_S."""
+        if self.timed_since is None or self.timed_since > end + CALL_TAIL_S:
+            return True
+        over = sum(level >= self.args.busy_dbfs for start, stop, level in self.levels
+                   if stop > end + CALL_TAIL_S and start < end + ORDER_LISTEN_S)
+        return over >= LISTEN_BUSY_BLOCKS
+
     def listen_verdict(self, end, now):
         """(final, busy) for the traffic listen of the reply to the call that ended at end. final: blocks reached
-        ORDER_LISTEN_S or the empty listen expired on the wall clock. busy: sampled traffic without a quiet
-        run from within CALL_TAIL_S of the call end through that bound."""
+        ORDER_LISTEN_S or the empty listen expired on the wall clock. busy: listen_busy, and until final."""
         final = bool(self.levels) and self.levels[-1][1] >= end + ORDER_LISTEN_S
         # Local policy treats an empty listen as VACANT. App C §C.5.2.4.2.3,
         # Table C-XXXI (Notice 1 C-XXXII), R_Listen sends COMMENCE for vacant traffic.
         if not final and now >= end + ORDER_LISTEN_S and self.listen_max(end) is None:
             return True, False
-        clear = (self.quiet_since is not None and self.quiet_since <= end + CALL_TAIL_S
-                 and self.quiet_end >= end + ORDER_LISTEN_S)
-        return final, not clear
+        return final, not final or self.listen_busy(end)
 
     def reply_arguments(self, peer, busy):
         lid = link_id(self.addresses[peer], self.mine)
@@ -345,12 +362,14 @@ class Endpoint:
 
     def listen_line(self, end, now):
         """The traffic listen's state for the reply to the call that ended at end: RLSU_CLEAR's fields. until is the
-        time the channel reads clear to (0 while it does not), quiet_since and quiet_end the quiet run's span ("-"
+        time the channel reads clear to (0 while it does not), quiet_since and quiet_end the span of the latest run of
+        blocks under --busy-dbfs ("-"
         with none), max_dbfs the highest block from the call's end to LISTEN_REPORT_S after it, busy_dbfs the
         threshold. The reply does not wait on it (§C.5.2.4.2.3)."""
-        clear = (self.quiet_since is not None and self.quiet_since <= end + CALL_TAIL_S
-                 and self.quiet_end >= max(end + TRAFFIC_LISTEN_S, now - 0.12))
-        until = min(self.quiet_end + 0.12, end + REPLY_MAX_S) if clear else 0.0
+        heard = self.levels[-1][1] if self.levels else None
+        clear = (heard is not None and heard >= max(end + TRAFFIC_LISTEN_S, now - 0.12)
+                 and not self.listen_busy(end))
+        until = min(heard + 0.12, end + REPLY_MAX_S) if clear else 0.0
         top = self.listen_max(end)
 
         def stamp(t):
