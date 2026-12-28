@@ -1336,6 +1336,105 @@ class Radio(unittest.TestCase):
         self.assertNotIn("link_end_at", self.m.tx[-1])
 
 
+class RejectReason(unittest.TestCase):
+    """What a rejected request tells the operator, by what became of its own transmissions (mARScom-station #121)."""
+
+    NODE_WHY = aq.REJECT_WHY[3]
+    OFF = "this station did not transmit: the ARQ transmitter program (gale-appa-tx) does not run"
+
+    wait_built, loop = Radio.wait_built, Radio.loop
+
+    def setUp(self):
+        real = aq.appa_tx
+        Radio.setUp(self)
+        self.real = real
+        self.m.proc_key = (SVC, A_ADDR, (("BB2BBB", B_ADDR), ("CC3CCC", C_ADDR)))
+        self.m.node = object()
+        conn = types.SimpleNamespace(send=lambda data: True)
+        self.m.sis = {sap: {"conn": conn, "bound": True} for sap in (13, 14)}
+
+    def submit(self, updu):
+        self.assertIsNone(self.m.submit(1, SVC, "operator", req_of(updu)))
+
+    def key(self, dst, result=True, why=""):
+        """One data transmission to dst: built, and keyed (result True) or refused."""
+        self.m.on_transmission([aq.encode(aq.DATA_ONLY, dst, A_ADDR, fsn=0, start=True, segment=spdu_data(13, 13))])
+        if self.m.tx[-1]["result"] == "taken":
+            self.wait_built()
+        if self.m.air.busy is not None:
+            self.m.air.done(self.m.air.n, result, why)
+
+    def reject(self, updu):
+        self.m.on_node_sis(13, {"type": sis.S_UNIDATA_REQUEST_REJECTED, "data": updu, "reason": 3})
+        _, _, (reason, text) = self.r.sis.answers[-1]
+        self.assertEqual(reason, 3, "the reason code is the node's")
+        self.assertTrue(text.startswith("not delivered: "), text)
+        entry = next(e for e in reversed(self.m.requests) if e["sha256"] == req_of(updu)["sha256"])
+        self.assertEqual(entry["why"], text[len("not delivered: "):], "status.arq.requests says the same")
+        return text[len("not delivered: "):]
+
+    def program_off(self):
+        aq.appa_tx = self.real  # the real DTE, to a port where nothing listens
+        self.r.conf.update({"appa-tx": f"127.0.0.1:{free_port()}",
+                            "appa-tx-spool": os.path.join(self.root, "spool.wav")})
+
+    def test_the_transmitter_program_does_not_run(self):
+        self.program_off()
+        self.submit(b"first")
+        for _ in range(3):
+            self.key(B_ADDR)
+        self.assertEqual(self.reject(b"first"), self.OFF)
+
+    def test_none_refused(self):
+        self.submit(b"first")
+        self.key(B_ADDR)
+        self.key(B_ADDR)
+        self.assertEqual(self.reject(b"first"), self.NODE_WHY)
+        self.submit(b"second")  # no transmission asked for at all: nothing to report of this station
+        self.assertEqual(self.reject(b"second"), self.NODE_WHY)
+
+    def test_some_refused_and_some_sent(self):
+        self.submit(b"first")
+        self.key(B_ADDR)
+        self.fake.fail = "the transmitter does not answer on 127.0.0.1:1 (TimeoutError)"
+        self.key(B_ADDR)
+        self.assertEqual(self.reject(b"first"), self.NODE_WHY + "; this station also did not send 1 of its 2 "
+                         "transmissions: the ARQ transmitter program (gale-appa-tx) does not answer")
+
+    def test_the_ptt_owner_did_not_report_it_keyed(self):
+        self.submit(b"first")
+        self.key(B_ADDR, False, "not keyed: gale-key did not answer (timed out)")
+        self.assertEqual(self.reject(b"first"),
+                         "this station has no confirmed transmission: the transmit key did not report it keyed")
+
+    def test_another_refusal_is_named_without_its_detail(self):
+        self.r.refuse = "the radio is keyed under the claim"
+        self.submit(b"first")
+        self.key(B_ADDR)
+        self.assertEqual(self.reject(b"first"), "this station did not transmit: the radio was already keyed")
+
+    def test_two_peers_at_once(self):
+        self.submit(b"to B")
+        self.fake.fail = "the transmitter does not answer on 127.0.0.1:1 (ConnectionRefusedError)"
+        self.key(B_ADDR)
+        self.r.link_up("CC3CCC", "caller")
+        self.submit(b"to C")
+        self.fake.fail = None
+        self.key(C_ADDR)
+        self.assertEqual(self.reject(b"to B"), self.OFF)
+        self.assertEqual(self.reject(b"to C"), self.NODE_WHY)
+
+    def test_a_later_request_after_the_program_starts(self):
+        self.fake.fail = "the transmitter does not answer on 127.0.0.1:1 (ConnectionRefusedError)"
+        self.submit(b"first")
+        self.key(B_ADDR)
+        self.assertEqual(self.reject(b"first"), self.OFF)
+        self.fake.fail = None
+        self.submit(b"second")
+        self.key(B_ADDR)
+        self.assertEqual(self.reject(b"second"), self.NODE_WHY)
+
+
 class ChannelHold(unittest.TestCase):
     """The T1 stand's hold (arq_test_hold, --test-fakes only): the next transmission the gate passes on the channel air
     waits, as a PTT owner holds an order, so T1 can end the link under it (issue #95)."""
