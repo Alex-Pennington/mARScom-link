@@ -1485,6 +1485,10 @@ class Manager:
                  "control": control, "standing": standing, "result": None, "why": ""}
         if self.air is not None and self.air.kind == "radio":
             entry["mode"] = self.tx_mode_setting() or mode or "600S"
+        dsts = {d["dst"] for raw in dpdus for _, d in deframe(raw)}
+        for q in self.pending:  # its refusals are these requests' to report (reject_text)
+            if q.get("to") in dsts:
+                q["tx"].append(entry)
         self.r.log("arq-frame-route", ok=ok, kind=",".join(f["type"] for f in frames), bytes=entry["bytes"])
         if ok and (self.air is None or not self.air.ready()):
             ok, why = False, "no air: s5066-air names none (radio, or channel:127.0.0.1:PORT)" if self.air is None else \
@@ -1834,6 +1838,7 @@ class Manager:
         st = {"tx_mode": TX_ARQ, "confirm": CONFIRM_CLIENT, "order": 0}
         x["conn"].send(sis.unidata_request(req["priority"], req["dest_sap"], paddr, st, req["ttl"], req["updu"]))
         p = {"cid": cid, "svc": svc, "sap": sap, "req": req, "mono": time.monotonic(),
+             "to": paddr, "tx": [],  # its transmissions: those to its station while it is pending (on_transmission)
              "entry": {"sha256": req["sha256"], "kind": kind, "bytes": len(req["updu"]), "submitted_at": now_text(),
                        "state": "with the node", "phase": PHASE_ACK, "reason": None,
                        "answered_at": None, "seconds": None, "why": ""}}
@@ -1872,6 +1877,8 @@ class Manager:
     def answer(self, q, ok, reason, why):
         """The node's answer, to the core: the confirm (state delivered: the next-hop transfer is done, A.2.1.7) or the reject."""
         e = q["entry"]
+        if not ok:
+            why = reject_text(q.get("tx") or [], why)
         e.update(state="delivered" if ok else "not delivered", answered_at=now_text(),
                  phase=PHASE_CONFIRMED if ok else PHASE_REJECTED, reason=None if ok else reason,
                  seconds=round(time.monotonic() - q["mono"], 3), why=why)
@@ -1936,3 +1943,59 @@ PHASE_CONFIRMED, PHASE_REJECTED = "confirmed", "rejected"
 REJECT_WHY = {0: "the 5066 node gave no reason", 1: "its time to live ran out before the far station had it",
               2: "the far station's client is not bound on its SAP", 3: "the far station's node did not respond",
               4: "the U_PDU is larger than the MTU", 5: "no transmission mode"}
+
+# Why one of this station's transmissions did not go out, for the operator: (a part of its refusal, plain words),
+# the first that fits. Fixed words, never the refusal itself: it can name a station, a channel or a port.
+LOCAL_CAUSES = (
+    ("(ConnectionRefusedError)", "the ARQ transmitter program (gale-appa-tx) does not run"),
+    ("the transmitter does not answer", "the ARQ transmitter program (gale-appa-tx) does not answer"),
+    ("appa-tx-spool", "the ARQ transmitter's audio file is not set (appa-tx-spool in gale-rx.conf)"),
+    ("tools/appa_tx.py is not installed", "the ARQ transmitter software is not installed"),
+    ("appa-tx is not set", "the ARQ transmitter is not set (appa-tx in gale-rx.conf)"),
+    ("Appendix A transmitter did not build it", "the ARQ transmitter program (gale-appa-tx) did not make the audio"),
+    ("110A EOM pattern", "the message holds the 110A end-of-message pattern, which cannot be sent"),
+    ("s5066-air names none", "no ARQ air is set (s5066-air in gale-rx.conf)"),
+    ("the air is not", "the ARQ air is not connected"),
+    ("the air did not", "the ARQ air is not connected"),
+    ("outbox", "there is no outbox for the transmitter's audio"),
+    (ALE_FIRST_WHY, "an ALE frame on the link went first"),
+    (LINK_ENDED_WHY, "the ALE link ended first"),
+    ("no ale-link runs", "the ALE program does not run"),
+    ("no ALE link", "no ALE link was up"),
+    ("radio is keyed", "the radio was already keyed"),
+    ("grant keys no answer", "nothing was heard from the linked station for too long to answer it"),
+    ("grant", "there is no grant to key it"),
+    ("not on the claim's channel", "the radio was not on the link's channel"),
+    ("tuner", "the antenna tuner was not ready"),
+)
+OTHER_CAUSE = "the station controller refused it (status.arq.refused has the reason)"
+# The PTT owner took the order and did not report it keyed (gale_rx arq_key_done): it may or may not have been sent.
+UNCONFIRMED = "not keyed: "
+UNCONFIRMED_CAUSE = "the transmit key did not report it keyed"
+
+
+def local_cause(why):
+    if why.startswith(UNCONFIRMED):
+        return UNCONFIRMED_CAUSE
+    return next((words for part, words in LOCAL_CAUSES if part in why), OTHER_CAUSE)
+
+
+def reject_text(entries, why):
+    """The reason a rejected request reports: why (the node's), unless this station's own transmissions for it were
+    refused. entries: the status.arq.tx records of the transmissions to its station since it was submitted. None on
+    the air: the local cause alone. Some on the air and some refused: why, and the refusals after it. A cancelled one
+    counts only when none went: an ALE link's end cancels frames in ordinary running."""
+    sent = sum(e["result"] == "sent" for e in entries)
+    failed = [e for e in entries if e["result"] == "refused" or (not sent and e["result"] == "cancelled")]
+    if not failed:
+        return why
+    causes = collections.Counter(local_cause(e["why"]) for e in failed)
+    cause = causes.most_common(1)[0][0]
+    unsure = any(e["why"].startswith(UNCONFIRMED) or (e["result"] == "taken" and e.get("state") == "ordered")
+                 for e in entries)
+    if sent:
+        did = "has no confirmation for" if unsure else "did not send"
+        return f"{why}; this station also {did} {len(failed)} of its {sent + len(failed)} transmissions: {cause}"
+    if unsure:
+        return f"this station has no confirmed transmission: {cause}"
+    return f"this station did not transmit: {cause}"
