@@ -854,6 +854,29 @@ static void arq_ttl_and_dead_peer() {
               s.n[0]->cas_stats().links_failed == 1 && s.n[0]->state(0x103) == c::State::IDLE &&
                   s.n[0]->stats().data_new == 0 && s.sent_cas[0][d::CAS_LINK_REQUEST] >= 2);
     }
+    // A made link stops answering with data under way (mARScom #67): the repeats end by
+    // themselves, and the node is then silent.
+    {
+        a::Config c0 = cfg(0x101);
+        c0.ack_wait_ms = 1000;
+        c0.link_timeout_ms = 5000;
+        Sim s(c0, cfg(0x102), 0, 4);
+        s.n[0]->submit(0x102, Bytes(20, 1), true, false, s.t + std::chrono::hours(1));
+        s.run_until([&] { return !s.done[0].empty(); }, s.t + std::chrono::minutes(5));
+        const bool made = s.done[0].size() == 1 && s.done[0][0].ok;
+        s.loss = 1;  // from here nothing arrives
+        s.n[0]->submit(0x102, Bytes(600, 2), true, false, s.t + std::chrono::hours(1));
+        s.run_until([&] { return s.done[0].size() == 2; }, s.t + std::chrono::minutes(30));
+        CHECK("made link, no answer: rejected, reason 3, long before the time to die",
+              made && s.done[0].size() == 2 && !s.done[0][1].ok && s.done[0][1].reason == 3);
+        CHECK("made link, no answer: the data was repeated, then the link was lost",
+              s.n[0]->stats().data_retx > 0 && s.n[0]->stats().links_lost == 1);
+        s.run_until([] { return false; }, s.t + std::chrono::minutes(5));  // what ends the link may still go
+        const auto types = s.sent_types[0], cas = s.sent_cas[0];
+        s.run_until([] { return false; }, s.t + std::chrono::hours(1));
+        CHECK("made link, no answer: nothing more is keyed",
+              s.sent_types[0] == types && s.sent_cas[0] == cas && !s.n[0]->transmitting());
+    }
 }
 
 static void nonarq_transfer() {
