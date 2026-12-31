@@ -46,7 +46,7 @@ python3 -IB tests/test_s5066_link.py
 python3 -IB tests/test_s5066_arq.py
 ```
 
-Station adapters such as ale_ctl.py and arq_ctl.py still need the host's service tables and controller callbacks. Run their integration tests through the [assembled pair](https://github.com/Alex-Pennington/mARScom/blob/main/PHASE3.md). The controller retains radio authority. The network client retains delivery policy. A local send or node confirmation never implies operator receipt.
+Station adapters such as ale_ctl.py and arq_ctl.py still need the host's service tables and controller callbacks. Run their integration tests through the [assembled pair](https://github.com/Alex-Pennington/mARScom/blob/main/history/phases/PHASE3.md). The controller retains radio authority. The network client retains delivery policy. A local send or node confirmation never implies operator receipt.
 
 ## SIS receive capacity
 
