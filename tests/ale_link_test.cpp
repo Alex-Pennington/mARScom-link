@@ -889,7 +889,7 @@ void test_not_keyed() {
         s.a.ctl.release("TSB", s.t);
         s.run_until(s.t + 3000);
         auto* u = find(s.a, al::Event::UNLINKED, tl);
-        CHECK(u && u->text == "released (TWAS not keyed: EMCON is on)", "A: %s", u ? u->text.c_str() : "none");
+        CHECK(u && u->text == "released (the end of the link was not transmitted: EMCON is on)", "A: %s", u ? u->text.c_str() : "none");
         CHECK(s.a.tx_spans.size() == spans, "no TWAS on the air");
         CHECK(s.b.ctl.linked("TSA"), "B keeps the link until its Twa");
     }
