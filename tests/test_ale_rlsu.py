@@ -823,7 +823,8 @@ class Coexistence(unittest.TestCase):
         r.unit_ale_refusal = lambda: None
         r.unit_revoke = unittest.mock.Mock()
         r.emcon_refusal = unittest.mock.Mock(return_value="EMCON on")
-        for name in ("unit_ale_order", "unit_call_gate", "unit_ale_gate"):
+        r.emcon_ended = self.rx.Runner.emcon_ended  # no link ended yet
+        for name in ("unit_ale_order", "unit_call_gate", "unit_ale_gate", "emcon_ended_why"):
             setattr(r, name, types.MethodType(getattr(self.rx.Runner, name), r))
         with unittest.mock.patch.object(self.rx.radio_head, "wav_seconds", return_value=0.1):
             for g in ("2g", "3g"):
