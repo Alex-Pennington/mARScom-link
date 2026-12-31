@@ -1180,7 +1180,7 @@ public:
                 links_.erase(p);
                 set_hs(Hs::NONE, now);
                 if (!term_reason_.empty())
-                    push({Event::UNLINKED, p, term_reason_ + (hs_aqc_ ? " (INLINK not keyed: " : " (TWAS not keyed: ") + why + ")", false, {}, {}, now});
+                    push({Event::UNLINKED, p, term_reason_ + " (the end of the link was not transmitted: " + why + ")", false, {}, {}, now});
                 break;
             }
             default:
