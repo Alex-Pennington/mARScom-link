@@ -839,6 +839,15 @@ public:
         if (diagnostic) diagnostic("dial changed", true);
     }
 
+    // The station's other transmitter has left the air (LOCAL-TX OFF): we heard nothing while it keyed, so Twt
+    // starts again (A.5.4.7), and the audio that still arrives late may be that transmission's. The key of our
+    // own frame ends before its TXDONE (tx_out_): the frame's end times what follows it, as before.
+    void own_key_over(double now) {
+        if (tx_out_) return;
+        listen_from_ = now + FEED_STALL_MS;
+        if (diagnostic) diagnostic("station key over", true);
+    }
+
     std::function<void(const std::string&, bool include_level)> diagnostic;
 
     explicit Controller(Config c, double now = 0) : cfg_(std::move(c)), last_busy_(now) {
@@ -1218,7 +1227,7 @@ public:
         }
         switch (hs_) {
             case Hs::LBT: {
-                // The listening a channel change starts again is not a busy channel: with nothing heard on
+                // The listening a channel change or our station's other transmitter starts again is not a busy channel: with nothing heard on
                 // the new channel it does not use up busy_max_ms. Bounded, for a dial that keeps changing.
                 const bool listening = !busy(now) && last_busy_ < listen_from_ &&
                     now - lbt_start_ < cfg_.busy_max_ms + FEED_STALL_MS + cfg_.twt_ms;
@@ -1998,7 +2007,7 @@ private:
     bool hs_poll_ = false, hs_poll_reply_ = false;
     unsigned tries_ = 0;
     double lbt_start_ = 0, lbt_not_before_ = 0, deadline_ = 0, last_tx_end_ = -1e18;
-    double listen_from_ = -1e18;  // the new channel's audio, after the last dial change
+    double listen_from_ = -1e18;  // the channel's audio, after the last dial change or other transmission of ours
     std::optional<ReplyStart> reply_;  // the response to the call under way: where it started
     bool last_tx_played_ = false;      // last_tx_end_ is the player's start plus the frame's length
     uint32_t seed_ = 2166136261u;

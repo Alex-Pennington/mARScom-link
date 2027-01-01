@@ -783,6 +783,25 @@ class TxDirTest(unittest.TestCase):
         self.out.flush()
         self.assertEqual(os.path.getsize(self.out.name), 0, "nothing on stdout")
 
+    def test_another_key_starts_the_listening_again(self):
+        # A.5.4.7: a data send of this station (LOCAL-TX ON to OFF) leaves the channel unheard. Twt starts again
+        # from the OFF, after FEED_STALL_MS of audio that may still be that send's: 3 s.
+        time.sleep(2.5)  # Twt since the start is done
+        self.c.send("LOCAL-TX ON")
+        time.sleep(0.5)
+        self.c.send("LOCAL-TX OFF")
+        off = time.time()
+        self.c.send("LINK TSB")
+        t, fr = self.tx(off)
+        self.assertGreaterEqual(t - off, 2.9, "no call without listening")
+        # Our own frame's key: OFF before TXDONE. The second call keeps its time.
+        self.c.send("LOCAL-TX ON")
+        self.c.send("LOCAL-TX OFF")
+        done = time.time()
+        self.c.send(f"TXDONE {fr['n']}")
+        t2, _ = self.tx(done, timeout=12)
+        self.assertLess(t2 - done, 2.8, "the retry is not held for our own frame")
+
 
 class FeedStallTest(unittest.TestCase):
     """A stall in the receive feed, upstream of ale-link, inside a frame (docs/ale-link.md, "The protocol

@@ -518,6 +518,7 @@ int main(int argc, char** argv) {
             return;
         }
         if (verb == "LOCAL-TX" && (addr == "ON" || addr == "OFF")) {
+            if (c.local_tx && addr == "OFF") ctl.own_key_over(now);
             c.local_tx = addr == "ON";
             return;
         }
