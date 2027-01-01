@@ -128,8 +128,8 @@ class FakeRunner:
         self.claims = []
 
 
-def req_of(updu, dest_sap=13):
-    return {"priority": 0, "dest_sap": dest_sap, "dest_addr": 0, "ttl": 0, "updu": updu,
+def req_of(updu, dest_sap=13, to="BB2BBB"):
+    return {"arq_peer": to, "priority": 0, "dest_sap": dest_sap, "dest_addr": 0, "ttl": 0, "updu": updu,
             "sha256": hashlib.sha256(updu).hexdigest(), "tx_mode": sis.TX_ARQ}
 
 
@@ -228,6 +228,39 @@ class Gate(unittest.TestCase):
                 entry = ale_ctl.Manager.linked_view(self.r.ale)[0]
                 self.assertEqual(entry["addresses"], expected)
                 self.assertEqual(entry["to"], expected[0])
+
+    def test_a_request_goes_only_for_the_linked_station_and_only_with_its_recipient(self):
+        """mARScom-web #11: the node sends to the linked station alone, so the caller must name the recipient."""
+        m, sent = self.m, []
+        m.proc_key = (SVC, A_ADDR, (("BB2BBB", B_ADDR), ("DD4DDD", C_ADDR)))
+        m.ready = lambda: True
+        m.sis[13] = {"conn": types.SimpleNamespace(send=sent.append)}
+        for role in ("caller", "called"):
+            self.r.link_up("BB2BBB", role)
+            for mode in (sis.TX_ARQ, sis.TX_NON_ARQ):  # non-ARQ: the controller's promoted request
+                for to, why in ((None, "came with no recipient"), ("", "came with no recipient"),
+                                ("DD4DDD", "is for DD4DDD"), ("ALL", "is for ALL"),
+                                ("CC3CCC", "does not know CC3CCC as an address of BB2BBB")):
+                    with self.subTest(role=role, mode=mode, to=to):
+                        req = dict(req_of(b"for another station"), tx_mode=mode)
+                        req.pop("arq_peer", None)
+                        sent.clear()
+                        m.pending.clear()
+                        if to is not None:
+                            req["arq_peer"] = to
+                        out = m.submit(1, SVC, "operator", req)
+                        self.assertEqual(sent, [], "given to the node, for the linked station's address")
+                        self.assertEqual(out[0], sis.UD_REJ_NODE_NOT_RESPONDING)
+                        self.assertIn("the link to BB2BBB is up", out[1])
+                        self.assertIn(why, out[1])
+                        self.assertIn("End that link, then send the message again", out[1])
+                        self.assertFalse(m.pending)
+                with self.subTest(role=role, mode=mode, to="the linked station"):
+                    sent.clear()
+                    m.pending.clear()
+                    self.assertIsNone(m.submit(1, SVC, "operator",
+                                               dict(req_of(b"receipt"), tx_mode=mode, arq_peer="bb2bbb")))
+                    self.assertEqual(sis.decode(sent.pop()[5:])["dest_addr"], B_ADDR)
 
     def test_second_self_address_labels_main_and_accepts_station_recipient(self):
         station, short = "TEST123", "AA1"
@@ -592,7 +625,7 @@ class Pair(unittest.TestCase):
         self.assertTrue(self.mb.view_linked(entry), "the caller's link is made at B")
         n = len(self.mb.tx)
         rec = os.urandom(300)
-        self.assertIsNone(self.mb.submit("cid-b", SVC, "operator", req_of(rec)))
+        self.assertIsNone(self.mb.submit("cid-b", SVC, "operator", req_of(rec, to="AA1AAA")))
         self.pump(lambda: self.b.sis.answers, 60, "B's receipt answered")
         self.assertIsNone(self.b.sis.answers[-1][2], self.b.sis.answers[-1])
         self.assertEqual([p["updu"] for _, p in self.a.indications], [rec])
@@ -1353,8 +1386,8 @@ class RejectReason(unittest.TestCase):
         conn = types.SimpleNamespace(send=lambda data: True)
         self.m.sis = {sap: {"conn": conn, "bound": True} for sap in (13, 14)}
 
-    def submit(self, updu):
-        self.assertIsNone(self.m.submit(1, SVC, "operator", req_of(updu)))
+    def submit(self, updu, to="BB2BBB"):
+        self.assertIsNone(self.m.submit(1, SVC, "operator", req_of(updu, to=to)))
 
     def key(self, dst, result=True, why=""):
         """One data transmission to dst: built, and keyed (result True) or refused."""
@@ -1418,7 +1451,7 @@ class RejectReason(unittest.TestCase):
         self.fake.fail = "the transmitter does not answer on 127.0.0.1:1 (ConnectionRefusedError)"
         self.key(B_ADDR)
         self.r.link_up("CC3CCC", "caller")
-        self.submit(b"to C")
+        self.submit(b"to C", "CC3CCC")
         self.fake.fail = None
         self.key(C_ADDR)
         self.assertEqual(self.reject(b"to B"), self.OFF)
@@ -1547,9 +1580,14 @@ class RadioPair(unittest.TestCase):
             r.conf["waveform-mode"] = "600S"
             r.tables = {SVC: {"transmit": True}}
             r.send_channel = lambda svc: self.fail("operator send reached the plain burst path")
+            r.arq_recipient_refusal = gale_rx.Runner.arq_recipient_refusal.__get__(r)
+
+        def told(req, to):  # the core's metadata for a request: no mode, and its recipient
+            return dict(req, payload_metadata=(req["sha256"], "", time.monotonic() + 10, to, None, ""))
+
         self.b.conf["arq-test-drop"] = "data3"
         submit = gale_rx.Runner.sis_submit
-        self.assertIsNone(submit(self.a, "msg", SVC, "operator", req_of(b"x" * 800)))
+        self.assertIsNone(submit(self.a, "msg", SVC, "operator", told(req_of(b"x" * 800), "BB2BBB")))
         self.pump(lambda: self.a.sis.answers, 40, "message confirmed")
         self.assertIsNone(self.a.sis.answers[-1][2])
         self.assertEqual(self.a.sis.frames, [("msg", sis.unidata_confirm(13, 0, b"x" * 800))])
@@ -1582,7 +1620,7 @@ class RadioPair(unittest.TestCase):
 
         b.cat.send = send
         receipt = dict(req_of(b"receipt"), tx_mode=sis.TX_NON_ARQ)
-        self.assertIsNone(submit(b, "receipt", SVC, "operator", receipt))
+        self.assertIsNone(submit(b, "receipt", SVC, "operator", told(receipt, "AA1AAA")))
         self.assertFalse(b.sis.frames)
         self.assertIn("link-arq", [kw["why_code"] for event, kw in b.events if event == "sis-route"])
         self.pump(lambda: b.done, 10, "unit order")
@@ -1613,9 +1651,9 @@ class RadioPair(unittest.TestCase):
 
         # The same SIS choice on the caller's radio, including a node refusal.
         self.ma.breaking[next(iter(self.a.ale.links))] = {}
-        self.assertIsNotNone(submit(self.a, "again", SVC, "operator", dict(receipt)))
+        self.assertIsNotNone(submit(self.a, "again", SVC, "operator", told(receipt, "BB2BBB")))
         self.ma.breaking.clear()
-        self.assertIsNone(submit(self.a, "again", SVC, "operator", dict(receipt)))
+        self.assertIsNone(submit(self.a, "again", SVC, "operator", told(receipt, "BB2BBB")))
         self.assertEqual(self.ma.pending[-1]["req"]["tx_mode"], sis.TX_NON_ARQ)
 
     def test_1200s_late_setup_leaves_time_for_data3_resend(self):
@@ -1710,7 +1748,7 @@ class RadioPair(unittest.TestCase):
         self.assertTrue(self.ma.turnarounds, "turnarounds measured")
         rec = os.urandom(300)
         self.assertTrue(self.mb.view_linked({"to": "AA1AAA"}))
-        self.assertIsNone(self.mb.submit("cid-b", SVC, "operator", req_of(rec)))
+        self.assertIsNone(self.mb.submit("cid-b", SVC, "operator", req_of(rec, to="AA1AAA")))
         self.pump(lambda: self.b.sis.answers, 60, "B's receipt answered")
         self.assertIsNone(self.b.sis.answers[-1][2])
         self.assertEqual([p["updu"] for _, p in self.a.indications], [rec])
