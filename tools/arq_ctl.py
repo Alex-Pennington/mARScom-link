@@ -1811,7 +1811,8 @@ class Manager:
     # -- SIS with the node
     def submit(self, cid, svc, kind, req):
         """A core request with ARQ (transmission mode 1): to the node, for the linked station's node. None when
-        taken; (reason, why) to reject now."""
+        taken; (reason, why) to reject now. req's arq_peer names the message's recipient, always: the node sends to
+        the linked station alone, so a request for another station, or with no recipient, is rejected."""
         rej = sis.UD_REJ_NODE_NOT_RESPONDING
         if not self.program():
             return rej, "this station runs no 5066 node (s5066-node is not set): no ARQ"
@@ -1823,8 +1824,15 @@ class Manager:
         if peer is None:
             return rej, role
         expected = req.get("arq_peer")
-        if expected and self.node_addr(expected) != paddr:
-            return rej, "no ALE link is up to this message's recipient"
+        if not expected or self.node_addr(expected) != paddr:
+            label = self.peer_label(svc, peer)
+            if not expected:
+                said = "this message came with no recipient"
+            elif expected.upper() == "ALL" or self.node_addr(expected) is not None:
+                said = f"this message is for {expected}"
+            else:
+                said = f"this station does not know {expected} as an address of {label}"
+            return rej, f"the link to {label} is up, and {said}. End that link, then send the message again"
         if peer in self.breaking:
             return rej, "the link is being ended (the end key's PHYSICAL LINK BREAK): no ARQ"
         if kind == "automatic":
