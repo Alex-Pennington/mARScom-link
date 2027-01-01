@@ -1983,6 +1983,10 @@ OTHER_CAUSE = "the station controller refused it (status.arq.refused has the rea
 UNCONFIRMED = ("keyed, then cut short: ", "keyed, then: ", "cut on the air: ", "may have gone out",
                "The Pi had no word", "Connection to the Pi lost")
 UNCONFIRMED_CAUSE = "the transmit key did not report it keyed"
+# gale-key could not send PTT off (gale_key key_and_play): the operator must act, so these words are the cause
+# whatever else failed.
+PTT_STUCK = "PTT OFF COULD NOT BE SENT"
+PTT_STUCK_CAUSE = f"{PTT_STUCK}: switch the radio off, it may still transmit"
 
 
 def unconfirmed(why):
@@ -2001,11 +2005,13 @@ def reject_text(entries, why):
     the air: the local cause alone. Some on the air and some refused: why, and the refusals after it. A cancelled one
     counts only when none went: an ALE link's end cancels frames in ordinary running."""
     sent = sum(e["result"] == "sent" for e in entries)
-    failed = [e for e in entries if e["result"] == "refused" or (not sent and e["result"] == "cancelled")]
+    stuck = [e for e in entries if PTT_STUCK in e["why"]]  # also a cancelled one: the radio may still transmit
+    failed = [e for e in entries
+              if e["result"] == "refused" or e in stuck or (not sent and e["result"] == "cancelled")]
     if not failed:
         return why
     causes = collections.Counter(local_cause(e["why"]) for e in failed)
-    cause = causes.most_common(1)[0][0]
+    cause = PTT_STUCK_CAUSE if stuck else causes.most_common(1)[0][0]
     unsure = any(unconfirmed(e["why"]) or (e["result"] == "taken" and e.get("state") == "ordered")
                  for e in entries)
     if sent:

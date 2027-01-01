@@ -1463,6 +1463,24 @@ class RejectReason(unittest.TestCase):
                                                    self.NODE_WHY).startswith(
                         f"{self.NODE_WHY}; this station also has no confirmation for 1 of its 2 transmissions: "))
 
+    def test_ptt_off_not_sent_tells_the_operator_to_switch_the_radio_off(self):
+        why = ("keyed, then: PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit (the watchdog is "
+               "trying); played")
+        warning = "PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit"
+        stuck = {"result": "refused", "why": why}
+        other = {"result": "refused", "why": "keyed, then cut short: cut: EMCON is on"}
+        sent = {"result": "sent", "why": ""}
+        cancelled = {"result": "cancelled", "why": f"{aq.LINK_ENDED_WHY}: {why}"}
+        for entries, said in (
+                ([stuck], f"this station has no confirmed transmission: {warning}"),
+                ([other, other, stuck], f"this station has no confirmed transmission: {warning}"),
+                ([sent, stuck], f"{self.NODE_WHY}; this station also has no confirmation for 1 of its 2 "
+                                f"transmissions: {warning}"),
+                ([sent, cancelled], f"{self.NODE_WHY}; this station also has no confirmation for 1 of its 2 "
+                                    f"transmissions: {warning}")):
+            with self.subTest(said=said):
+                self.assertEqual(aq.reject_text(entries, self.NODE_WHY), said)
+
     def test_a_refusal_before_the_key_is_not_one_that_may_have_gone_out(self):
         for why in ("not keyed: busy: keyed", "not keyed: EMCON is on; not keyed",
                     "not keyed: OSError: no table; not keyed", "not keyed: gale-key did not take the order (no socket)",
