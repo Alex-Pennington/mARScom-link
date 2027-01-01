@@ -745,6 +745,44 @@ class Coexistence(unittest.TestCase):
                     self.assertEqual(proc.out, b"LOCAL-TX ON\nLOCAL-TX OFF\n")
                     proc.out = b""
 
+    def real_keys(self):
+        """The controller's own key, release and own-transmission rules, on the fake runner."""
+        r, run = self.r, self.rx.Runner
+        r.key_state = lambda: run.key_state(r)
+        r.key_on = lambda c: run.key_on(r, c)
+        r.key_off = lambda c, audio_start=None: run.key_off(r, c, audio_start)
+        r.release = lambda c, why: run.release(r, c, why)
+        r.grant, r.sched_deferred = lambda: None, False
+        self.removed = []
+        r.remove_spool = self.removed.append
+
+    def test_a_frame_on_the_key_when_ale_link_stops_still_ends_its_key(self):
+        # mARScom-link#16: the key stayed marked, and every later burst on the radio read as our own.
+        self.real_keys()
+        self.call("3g")
+        claim = self.r.claims["radio"]
+        self.assertTrue(claim["keyed"])
+        for stop in range(2):  # a second stop during the same frame
+            self.m.fail_proc("ALE modem closed its control socket")
+            self.start()
+        self.assertTrue(claim["keyed"], "the frame is still on the key")
+        # The new ale-link counts from 1 again: its frame 1 is refused while the old frame 1 is on the key.
+        self.call("3g")
+        new = self.m.modems["3g"]
+        self.assertIn(b"TXFAIL 1 ", new.out)
+        self.assertEqual(len(self.orders), 1)
+        new.out = b""
+        self.removed.clear()
+        self.m.order_done("1", True, {"keyed": True, "exit": 0}, None)
+        self.assertFalse(claim["keyed"])
+        self.assertNotIn(b"TXDONE", new.out, "the old frame's end is not the new ale-link's")
+        self.assertEqual(self.removed, ["3g.wav"])
+        self.rx.Runner.release_deferred(self.r, time.monotonic())
+        self.assertFalse(self.r.claims)
+        later = time.time() + 3600
+        burst = {"carrier_sample_utc": later, "last_data_sample_utc": later + 5}
+        self.assertFalse(self.rx.Runner.own_transmission(self.r, "radio", burst, False))
+
     def test_gale_key_freezes_rlsu_floor_through_recovery(self):
         self.r.unit = lambda: False
         self.r.key_state = lambda: self.rx.Runner.key_state(self.r)
