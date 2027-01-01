@@ -1476,43 +1476,6 @@ static void test_no_receive_sound() {
     CHECK(s.run_until(20000, [&] { return s.a.ctl.linked("TSB") && s.b.ctl.linked("TSA"); }), "answer not held");
 }
 
-// A link termination is not sent over traffic: it waits for the channel, and after TERM_HOLD_MS it is not sent at
-// all. The link ends here then, and at the far station by its Twa (MIL-STD-188-141B A.5.5.3.5).
-static void test_termination_waits() {
-    std::printf("link termination on a busy channel:\n");
-    for (double busy : {3000.0, 20000.0}) {
-        Sim s(config("TSA"), config("TSB"), 10, 1);
-        s.run_until(3000);
-        s.a.ctl.link("TSB", s.t);
-        CHECK(s.run_until(20000, [&] { return s.a.ctl.linked("TSB") && s.b.ctl.linked("TSA"); }), "linked");
-        s.run_until(s.t + 3000);
-        const double from = s.t;
-        s.int_from = from, s.int_to = from + busy;
-        s.run_until(from + 500);
-        const size_t n = s.a.tx_spans.size();
-        const double asked = s.t;
-        s.a.ctl.release("TSB", s.t);
-        std::string why;
-        double ended = -1;
-        while (s.t < asked + 15000 && ended < 0) {
-            s.run_until(s.t + 10);
-            for (auto& e : s.a.events)
-                if (e.kind == al::Event::UNLINKED) why = e.text, ended = s.t;
-        }
-        if (busy < al::TERM_HOLD_MS) {
-            CHECK(s.a.tx_spans.size() == n + 1 && s.a.tx_spans[n].first >= from + busy && why == "released",
-                  "sent after the traffic: at %.0f, %s", s.a.tx_spans.size() > n ? s.a.tx_spans[n].first - from : -1,
-                  why.c_str());
-        } else {
-            CHECK(s.a.tx_spans.size() == n && !s.a.ctl.linked("TSB") &&
-                  why == "released (the end of the link was not transmitted: channel busy)" &&
-                  ended >= asked + al::TERM_HOLD_MS && ended <= asked + al::TERM_HOLD_MS + 40,
-                  "not sent, ended here at %.0f: %s", ended - asked, why.c_str());
-            CHECK(s.run_until(s.t + 40000, [&] { return !s.b.ctl.linked("TSA"); }), "the far station's Twa ends it");
-        }
-    }
-}
-
 static void test_lqa_poll() {
     auto ca = config("TSA"), cb = config("TSB");
     ca.poll_lqa = cb.poll_lqa = true;
@@ -1851,7 +1814,6 @@ int main(int argc, char** argv) {
     test_dial_change();
     test_own_key();
     test_no_receive_sound();
-    test_termination_waits();
     test_floor_after_key();
     test_crossed();
     test_not_keyed();

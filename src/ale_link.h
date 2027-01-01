@@ -56,10 +56,6 @@ constexpr double TS_MAX = 50000;     // maximum scan period Ts max, 50 s (Table 
 // is still in. When no audio comes at all, the clock ends the frame this much later: the receive feed has
 // stopped. Our choice: longer than any hold of a working feed, and the frame's words are kept.
 constexpr double FEED_STALL_MS = 1000;
-// A link termination waits this long for a busy channel to clear, then is not sent: the link ends here, and at the
-// far station by its Twa (A.5.5.3.5.2). Our choice: under the station controller's 10 s wait for a TWAS (ale_ctl
-// TWAS_WAIT_S).
-constexpr double TERM_HOLD_MS = 8000;
 
 // The demodulator's own lag, known from its code: openALE's WordGridTracker reports a word that
 // needed no Golay correction once the decode one symbol (64 samples at 8 kHz, 8 ms) past its
@@ -1241,25 +1237,6 @@ public:
             }
         }
         switch (hs_) {
-            case Hs::TERM_TX:
-                // Never over traffic (a frame arriving, or a level over the floor). A.5.4.7 binds calls and sounds
-                // only; that a termination waits too is our choice.
-                if (!tx_ || tx_out_ || !occupied()) {
-                    term_busy_since_.reset();
-                } else if (!term_busy_since_) {
-                    term_busy_since_ = now;
-                } else if (now - *term_busy_since_ >= TERM_HOLD_MS) {
-                    const std::string p = hs_peer_;
-                    tx_.reset();
-                    links_.erase(p);
-                    set_hs(Hs::NONE, now);
-                    if (diagnostic) diagnostic("termination not sent: channel busy", true);
-                    if (!term_reason_.empty())
-                        push({Event::UNLINKED, p, term_reason_ + " (the end of the link was not transmitted: channel busy)",
-                              false, {}, {}, now});
-                    start_next(now);
-                }
-                break;
             case Hs::LBT: {
                 // The listening a channel change or our station's other transmitter starts again is not a busy channel: with nothing heard on
                 // the new channel it does not use up busy_max_ms. Bounded, for a dial that keeps changing.
@@ -1315,7 +1292,6 @@ public:
             diagnostic(b, true);
         }
         if (!tx_ || tx_out_ || held_ || now < tx_->not_before) return std::nullopt;
-        if (hs_ == Hs::TERM_TX && occupied()) return std::nullopt;
         if (slotted_reply() && now + tx_->words.size()*TRW > slot_end_) {
             abort_hs("response slot missed", now);
             return std::nullopt;
@@ -1340,9 +1316,7 @@ public:
         if (tx_ && !tx_out_ && !held_) {
             if (hs_ == Hs::CHANNEL_TX) {
                 if (!level_busy_ && frame_.empty()) take(std::max(tx_->not_before, quiet_since() + cfg_.twt_ms));
-            } else if (hs_ == Hs::TERM_TX && occupied()) {
-                if (term_busy_since_) take(*term_busy_since_ + TERM_HOLD_MS);
-            } else if (hs_ != Hs::CHANNEL_REPLY_TX || !occupied()) {
+            } else if (hs_ != Hs::CHANNEL_REPLY_TX || (!level_busy_ && frame_.empty())) {
                 take(tx_->not_before);
             }
         }
@@ -1377,7 +1351,6 @@ private:
     };
 
     bool busy(double) const { return level_busy_ || !frame_.empty() || tx_out_ || held_; }
-    bool occupied() const { return level_busy_ || !frame_.empty(); }  // someone else is on the air
     // Where the listening before a transmission of our own wish counts from.
     double quiet_since() const { return std::max(last_busy_, listen_from_); }
 
@@ -1484,7 +1457,6 @@ private:
             hs_caller_ = true;
             hs_aqc_ = term.aqc;
             term_reason_ = twa ? "" : "released";
-            term_busy_since_.reset();
             set_hs(Hs::TERM_TX, now);
             if (hs_aqc_) {
                 auto words = aqc::make_unit_departure(p, cfg_.self);
@@ -2047,7 +2019,6 @@ private:
     bool hs_poll_ = false, hs_poll_reply_ = false;
     unsigned tries_ = 0;
     double lbt_start_ = 0, lbt_not_before_ = 0, deadline_ = 0, last_tx_end_ = -1e18;
-    std::optional<double> term_busy_since_;  // a termination held by a busy channel, since then
     std::optional<double> sound_;  // the newest sound read (sound()); empty: the driver has no receive input
     double deaf_at_ = -1e18;       // the last tick with no sound that nothing of ours explains
     double listen_from_ = -1e18;  // the channel's audio, after the last dial change or other transmission of ours
