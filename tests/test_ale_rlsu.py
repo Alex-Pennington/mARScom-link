@@ -183,6 +183,44 @@ class Expiry(unittest.TestCase):
             self.assertEqual(e.client.lines[-1], f"FAILED {PEER} RLSU channel or response window elapsed ({phase}){detail}")
 
 
+class TheCallListensOnTheNewChannel(unittest.TestCase):
+    """App C C.5.2.4.5.1: a call listens 2 s on its calling channel. After DIAL-CHANGED, what was heard before it,
+    and for FEED_STALL_S of late audio, does not count."""
+
+    def call_after_a_dial_change(self, level, before=NOISE):
+        e = endpoint(self)
+        s = Stream(e, 1000)
+        with unittest.mock.patch.object(ale_rlsu.time, "time", s.at):
+            s.blocks(60, before)  # the floor is learned
+            changed = s.at()
+            e.command("DIAL-CHANGED")
+            e.command(f"LINK {PEER}")
+            e.tick()  # the loop's next pass, before any audio of the new channel
+            s.blocks(10, level)
+        calls = [ln for ln in e.client.lines if ln.startswith("TX ")]
+        if not calls:
+            return None
+        return float(calls[0].split(" at=")[1].split()[0]) - changed
+
+    def test_a_free_channel_is_listened_to_before_the_call(self):
+        after = self.call_after_a_dial_change(NOISE)
+        self.assertGreaterEqual(after, 1.0 + ale_rlsu.CALL_LISTEN_S - 0.05)  # 1.0: ale-link's FEED_STALL_MS
+        self.assertLess(after, 1.0 + ale_rlsu.CALL_LISTEN_S + 0.2)
+
+    def test_traffic_on_the_new_channel_holds_the_call(self):
+        self.assertIsNone(self.call_after_a_dial_change(NOISE + 20))
+        self.assertIsNone(self.call_after_a_dial_change(NOISE + 20, before=NOISE + 8))
+
+    def test_a_threshold_learned_on_a_louder_channel_stays(self):
+        # Noise over the configured threshold, learned before the tune: nothing learns during the call.
+        for louder in (5, 8):
+            with self.subTest(louder=louder):
+                self.assertIsNotNone(self.call_after_a_dial_change(NOISE + louder, before=NOISE + louder))
+
+    def test_a_threshold_learned_on_a_quieter_channel_goes_back_to_the_configured_one(self):
+        self.assertIsNotNone(self.call_after_a_dial_change(NOISE, before=NOISE - 20))
+
+
 class ReplyKeysInItsSlot(unittest.TestCase):
     def test_a_floor_risen_4_5_db_still_keys_the_reply_in_its_slot(self):
         # 2026-12-07: the noise rose over the threshold measured earlier; every block of the traffic listen read busy,
