@@ -1977,13 +1977,20 @@ LOCAL_CAUSES = (
     ("tuner", "the antenna tuner was not ready"),
 )
 OTHER_CAUSE = "the station controller refused it (status.arq.refused has the reason)"
-# The PTT owner took the order and did not report it keyed (gale_rx arq_key_done): it may or may not have been sent.
-UNCONFIRMED = "not keyed: "
+# The PTT owner did not report it keyed, and it may have gone out, or it went out in part: the words of gale_rx
+# arq_key_done and radio_head.py that say so. Looked for anywhere in the reason: a cancelled one has the link's end
+# in front. A refusal before the key ("not keyed: ...") holds none of them.
+UNCONFIRMED = ("keyed, then cut short: ", "keyed, then: ", "cut on the air: ", "may have gone out",
+               "The Pi had no word", "Connection to the Pi lost")
 UNCONFIRMED_CAUSE = "the transmit key did not report it keyed"
 
 
+def unconfirmed(why):
+    return any(words in why for words in UNCONFIRMED)
+
+
 def local_cause(why):
-    if why.startswith(UNCONFIRMED):
+    if unconfirmed(why):
         return UNCONFIRMED_CAUSE
     return next((words for part, words in LOCAL_CAUSES if part in why), OTHER_CAUSE)
 
@@ -1999,7 +2006,7 @@ def reject_text(entries, why):
         return why
     causes = collections.Counter(local_cause(e["why"]) for e in failed)
     cause = causes.most_common(1)[0][0]
-    unsure = any(e["why"].startswith(UNCONFIRMED) or (e["result"] == "taken" and e.get("state") == "ordered")
+    unsure = any(unconfirmed(e["why"]) or (e["result"] == "taken" and e.get("state") == "ordered")
                  for e in entries)
     if sent:
         did = "has no confirmation for" if unsure else "did not send"
