@@ -1454,11 +1454,12 @@ class RejectReason(unittest.TestCase):
                     "cut on the air: EMCON is on. Part or all of the frame may have gone out.",
                     "The Pi had no word; its watch stopped the frame: how much went out is not known." + halted,
                     "Connection to the Pi lost: the watch stops the frame about 5 s after; amount unknown." + halted):
+            cause = ("PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit"
+                     if "PTT OFF" in why else "the transmit key did not report it keyed")
             for result, said in (("refused", why), ("cancelled", f"{aq.LINK_ENDED_WHY}: {why}")):
                 with self.subTest(said=said):
                     self.assertEqual(aq.reject_text([{"result": result, "why": said}], self.NODE_WHY),
-                                     "this station has no confirmed transmission: the transmit key did not report "
-                                     "it keyed")
+                                     f"this station has no confirmed transmission: {cause}")
                     self.assertTrue(aq.reject_text([{"result": "sent", "why": ""}, {"result": "refused", "why": said}],
                                                    self.NODE_WHY).startswith(
                         f"{self.NODE_WHY}; this station also has no confirmation for 1 of its 2 transmissions: "))
