@@ -831,7 +831,11 @@ public:
         std::optional<double> deferred_since = std::nullopt;
     };
 
-    void dial_changed() const {
+    // The radio's dial or mode changed at `now`. Listening before transmit counts only on the channel of
+    // the transmission (A.5.4.7.1), so Twt starts again. The receive audio arrives late: what comes within
+    // FEED_STALL_MS, our longest hold of a working feed, may be the old channel's and is not counted.
+    void dial_changed(double now) {
+        listen_from_ = now + FEED_STALL_MS;
         if (diagnostic) diagnostic("dial changed", true);
     }
 
@@ -1213,16 +1217,21 @@ public:
             }
         }
         switch (hs_) {
-            case Hs::LBT:
-                if (now - lbt_start_ >= cfg_.busy_max_ms) {
+            case Hs::LBT: {
+                // The listening a channel change starts again is not a busy channel: with nothing heard on
+                // the new channel it does not use up busy_max_ms. Bounded, for a dial that keeps changing.
+                const bool listening = !busy(now) && last_busy_ < listen_from_ &&
+                    now - lbt_start_ < cfg_.busy_max_ms + FEED_STALL_MS + cfg_.twt_ms;
+                if (now - lbt_start_ >= cfg_.busy_max_ms && !listening) {
                     const std::string p = hs_peer_;
                     set_hs(Hs::NONE, now);
                     drop_request(p);
                     fail(p, "channel busy", now);
-                } else if (!busy(now) && now - last_busy_ >= cfg_.twt_ms && now >= lbt_not_before_) {
+                } else if (!busy(now) && now - quiet_since() >= cfg_.twt_ms && now >= lbt_not_before_) {
                     send_call(now);
                 }
                 break;
+            }
             case Hs::CHANNEL_WAIT:
                 if (!linked(hs_peer_) || (!channel_reply_pending() && now >= receive_deadline(deadline_)))
                     channel_result("no reply", now);
@@ -1266,7 +1275,7 @@ public:
             abort_hs("response slot missed", now);
             return std::nullopt;
         }
-        if (hs_ == Hs::CHANNEL_TX && now < last_busy_ + cfg_.twt_ms) return std::nullopt;
+        if (hs_ == Hs::CHANNEL_TX && now < quiet_since() + cfg_.twt_ms) return std::nullopt;
         if ((hs_ == Hs::CHANNEL_TX || hs_ == Hs::CHANNEL_REPLY_TX) &&
             (busy(now) || now >= deadline_)) return std::nullopt;
         end_deferral("keyed", now);
@@ -1285,12 +1294,12 @@ public:
         if (!frame_.empty()) take(receive_deadline(frame_end()));
         if (tx_ && !tx_out_ && !held_) {
             if (hs_ == Hs::CHANNEL_TX) {
-                if (!level_busy_ && frame_.empty()) take(std::max(tx_->not_before, last_busy_ + cfg_.twt_ms));
+                if (!level_busy_ && frame_.empty()) take(std::max(tx_->not_before, quiet_since() + cfg_.twt_ms));
             } else if (hs_ != Hs::CHANNEL_REPLY_TX || (!level_busy_ && frame_.empty())) {
                 take(tx_->not_before);
             }
         }
-        if (hs_ == Hs::LBT) take(std::max(last_busy_ + cfg_.twt_ms, lbt_not_before_));
+        if (hs_ == Hs::LBT) take(std::max(quiet_since() + cfg_.twt_ms, lbt_not_before_));
         if ((hs_ == Hs::WAIT_RESPONSE || hs_ == Hs::WAIT_ACK) &&
             (frame_.empty() || first_valid_end() > first_word_limit()))
             take(receive_deadline(wait_expiry()));
@@ -1321,6 +1330,8 @@ private:
     };
 
     bool busy(double) const { return level_busy_ || !frame_.empty() || tx_out_ || held_; }
+    // Where the listening before a transmission of our own wish counts from.
+    double quiet_since() const { return std::max(last_busy_, listen_from_); }
 
     void try_grant(double now) {
         if (!hold_asked_ || held_ || tx_out_) return;
@@ -1987,6 +1998,7 @@ private:
     bool hs_poll_ = false, hs_poll_reply_ = false;
     unsigned tries_ = 0;
     double lbt_start_ = 0, lbt_not_before_ = 0, deadline_ = 0, last_tx_end_ = -1e18;
+    double listen_from_ = -1e18;  // the new channel's audio, after the last dial change
     std::optional<ReplyStart> reply_;  // the response to the call under way: where it started
     bool last_tx_played_ = false;      // last_tx_end_ is the player's start plus the frame's length
     uint32_t seed_ = 2166136261u;
