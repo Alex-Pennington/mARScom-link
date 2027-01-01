@@ -892,9 +892,18 @@ class FeedStallTest(unittest.TestCase):
         txdir = os.path.join(self.d, "out")
         os.makedirs(txdir)
         (port,) = free_ports(1)
-        self.start("a", ["--self", "TSA", "--control", f"127.0.0.1:{port}", "--tx-dir", txdir,
-                         "--retry-jitter-ms", "0"])
+        a, _ = self.start("a", ["--self", "TSA", "--control", f"127.0.0.1:{port}", "--tx-dir", txdir,
+                                "--retry-jitter-ms", "0"])
         c = Control(port)
+        heard = threading.Event()
+
+        def sound():  # no call goes out with no receive sound: 10 ms of low noise, in real time
+            rng = random.Random(1)
+            while not heard.wait(0.01):
+                a.stdin.write(struct.pack("<480h", *(int(rng.gauss(0, 30)) for _ in range(480))))
+                a.stdin.flush()
+        feeder = threading.Thread(target=sound, daemon=True)
+        feeder.start()
         try:
             c.send("LINK TSB")
             _, line = c.wait(r"^TX \d+ ", 8)
@@ -904,6 +913,8 @@ class FeedStallTest(unittest.TestCase):
                 pcm = w.readframes(w.getnframes())
             c.send(f"TXFAIL {line.split()[1]} test")
         finally:
+            heard.set()
+            feeder.join(timeout=5)
             c.close()
         self.assertAlmostEqual(len(pcm) / 2 / self.RATE, 4 * TRW, delta=0.002, msg="four words")
         return pcm
