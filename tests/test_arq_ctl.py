@@ -1569,7 +1569,8 @@ class RadioPair(unittest.TestCase):
         b.unit_ale_gate = lambda *args, **kw: None
         b.conf["draws-dry-run"] = "yes"
         b.lock, b.done = threading.Lock(), []
-        for name in ("arq_order", "unit_arq_gate", "answered_link", "arq_cancel_go", "arq_key_done"):
+        for name in ("arq_order", "unit_arq_gate", "answered_link", "arq_cancel_go", "arq_key_done", "unit_go",
+                     "unit_frame_end"):
             setattr(b, name, getattr(gale_rx.Runner, name).__get__(b))
         b.cat = object.__new__(gale_rx.radio_head.DrawsUnit)
         b.cat.hold_refusal = lambda: None
