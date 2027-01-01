@@ -187,10 +187,11 @@ class Endpoint:
                 self.local_tx = active
                 self.tx_changed()
         elif verb == "DIAL-CHANGED":
-            # App C C.5.2.4.5.1: the listen before a call is on the calling channel. Threshold and quiet start again.
+            # App C C.5.2.4.5.1: the listen before a call is on the calling channel. The quiet starts again. The
+            # threshold never goes down here: nothing learns during a call, which follows the tune at once.
             self.dial_at = time.time() + FEED_STALL_S
             self.learn_after = max(self.learn_after, self.dial_at)
-            self.call_busy = self.args.busy_dbfs
+            self.call_busy = max(self.call_busy, self.args.busy_dbfs)
             self.call_quiet = None
             self.noise.clear()
         elif verb == "STATUS":

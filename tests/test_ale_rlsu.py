@@ -187,11 +187,11 @@ class TheCallListensOnTheNewChannel(unittest.TestCase):
     """App C C.5.2.4.5.1: a call listens 2 s on its calling channel. After DIAL-CHANGED, what was heard before it,
     and for FEED_STALL_S of late audio, does not count."""
 
-    def call_after_a_dial_change(self, level):
+    def call_after_a_dial_change(self, level, before=NOISE):
         e = endpoint(self)
         s = Stream(e, 1000)
         with unittest.mock.patch.object(ale_rlsu.time, "time", s.at):
-            s.blocks(5, NOISE)
+            s.blocks(60, before)  # the floor is learned
             changed = s.at()
             e.command("DIAL-CHANGED")
             e.command(f"LINK {PEER}")
@@ -209,6 +209,16 @@ class TheCallListensOnTheNewChannel(unittest.TestCase):
 
     def test_traffic_on_the_new_channel_holds_the_call(self):
         self.assertIsNone(self.call_after_a_dial_change(NOISE + 20))
+        self.assertIsNone(self.call_after_a_dial_change(NOISE + 20, before=NOISE + 8))
+
+    def test_a_threshold_learned_on_a_louder_channel_stays(self):
+        # Noise over the configured threshold, learned before the tune: nothing learns during the call.
+        for louder in (5, 8):
+            with self.subTest(louder=louder):
+                self.assertIsNotNone(self.call_after_a_dial_change(NOISE + louder, before=NOISE + louder))
+
+    def test_a_threshold_learned_on_a_quieter_channel_goes_back_to_the_configured_one(self):
+        self.assertIsNotNone(self.call_after_a_dial_change(NOISE, before=NOISE - 20))
 
 
 class ReplyKeysInItsSlot(unittest.TestCase):
