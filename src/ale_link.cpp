@@ -514,7 +514,7 @@ int main(int argc, char** argv) {
             return;
         }
         if (verb == "DIAL-CHANGED") {
-            ctl.dial_changed();
+            ctl.dial_changed(now);
             return;
         }
         if (verb == "LOCAL-TX" && (addr == "ON" || addr == "OFF")) {
