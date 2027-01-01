@@ -50,6 +50,7 @@ constexpr double TLWW = TRW;        // last word wait
 constexpr double AQC_PSK_TAIL_MS = 56;  // optional post-PART2 sequence and guards, A.5.8.1.6.1
 constexpr double TDRW = 2 * TRW;    // detect redundant word period, 784 ms
 constexpr double TS_MAX = 50000;     // maximum scan period Ts max, 50 s (Table A-XV): the longest scanning call
+constexpr double VISIT_MARGIN_MS = 500;  // a round's visit listens this much past Twt: audio of the channel before still arrives
 // A frame is over when its audio has gone Tlww plus end_ms past its last word (docs/ale-link.md, "The
 // protocol as built", "A frame's end"). When the driver reports the audio it has heard (Controller::heard),
 // that is read on the audio's own time, so a receive feed held upstream does not end a frame its next word
@@ -911,9 +912,12 @@ public:
     // made is reported again at once. scan_ms above 0: `peer` may be scanning, so the call opens
     // with a scanning call of that length (Tsc, A.5.5.3.1), at most Ts max (Table A-XV), and waits
     // Twrt = Twr + Tt for the response; 0: a single-channel call (Tsc = 0, Annex B).
+    // visit_ms above 0: one channel of a round over several (A.5.5.2.3, A.5.5.3.1). One call only, and not
+    // before Twt plus VISIT_MARGIN_MS of listening since the request, with audio received for Twt of it, so the
+    // listen is on this channel and not on the one before; "channel busy" when that took visit_ms.
     void link(const std::string& peer, double now, const std::string& amd = "", double scan_ms = 0,
               bool use_aqc = false, unsigned resource = aqc::undeclared_resource,
-              bool poll = false) {
+              bool poll = false, double visit_ms = 0) {
         if (peer.find_first_of(",@") != std::string::npos) {
             if (use_aqc || poll || !link_many(peer, now, scan_ms, amd)) fail(peer, "invalid collective call", now);
             return;
@@ -938,7 +942,7 @@ public:
         }
         for (auto& r : requests_)
             if (r.peer == peer) return;  // already asked
-        requests_.push_back({peer, amd, now, std::clamp(scan_ms, 0.0, TS_MAX), use_aqc, resource, poll});
+        requests_.push_back({peer, amd, now, std::clamp(scan_ms, 0.0, TS_MAX), use_aqc, resource, poll, {}, false, visit_ms});
         start_next(now);
     }
 
@@ -1214,12 +1218,12 @@ public:
         }
         switch (hs_) {
             case Hs::LBT:
-                if (now - lbt_start_ >= cfg_.busy_max_ms) {
+                if (now - lbt_start_ >= (hs_visit_ms_ > 0 ? hs_visit_ms_ : cfg_.busy_max_ms)) {
                     const std::string p = hs_peer_;
                     set_hs(Hs::NONE, now);
                     drop_request(p);
                     fail(p, "channel busy", now);
-                } else if (!busy(now) && now - last_busy_ >= cfg_.twt_ms && now >= lbt_not_before_) {
+                } else if (!busy(now) && now - last_busy_ >= cfg_.twt_ms && now >= lbt_not_before_ && visit_listened(now)) {
                     send_call(now);
                 }
                 break;
@@ -1290,7 +1294,7 @@ public:
                 take(tx_->not_before);
             }
         }
-        if (hs_ == Hs::LBT) take(std::max(last_busy_ + cfg_.twt_ms, lbt_not_before_));
+        if (hs_ == Hs::LBT && hs_visit_ms_ <= 0) take(std::max(last_busy_ + cfg_.twt_ms, lbt_not_before_));
         if ((hs_ == Hs::WAIT_RESPONSE || hs_ == Hs::WAIT_ACK) &&
             (frame_.empty() || first_valid_end() > first_word_limit()))
             take(receive_deadline(wait_expiry()));
@@ -1318,6 +1322,7 @@ private:
         bool poll = false;
         Members members{};
         bool return_scan = false;
+        double visit_ms = 0;  // above 0: one channel of a round (link())
     };
 
     bool busy(double) const { return level_busy_ || !frame_.empty() || tx_out_ || held_; }
@@ -1452,6 +1457,7 @@ private:
         return_scan_ = requests_.front().return_scan;
         kind_ = members_.empty() ? CallKind::individual : collective(members_);
         hs_amd_ = requests_.front().amd;
+        hs_visit_ms_ = requests_.front().visit_ms;
         hs_poll_ = requests_.front().poll;
         hs_poll_reply_ = false;
         hs_scan_ms_ = requests_.front().scan_ms;
@@ -1495,6 +1501,13 @@ private:
             w.push_back(word24(ty, chars21(t.data() + i)));
         }
         return w;
+    }
+
+    // A visit's listen on its own channel: the time since the request, and audio received over Twt of it (a stopped
+    // feed reads quiet, and is not a clear channel). True for any other call.
+    bool visit_listened(double now) const {
+        return hs_visit_ms_ <= 0 ||
+               (now - lbt_start_ >= cfg_.twt_ms + VISIT_MARGIN_MS && heard_ - lbt_start_ >= cfg_.twt_ms);
     }
 
     void send_call(double now) {
@@ -1543,7 +1556,7 @@ private:
             return;
         }
         if (hs_ == Hs::WAIT_RESPONSE) {
-            if (tries_ < cfg_.call_tries) {
+            if (hs_visit_ms_ <= 0 && tries_ < cfg_.call_tries) {
                 // Try again: listen before transmit, then call (A.5.5.3.1).
                 lbt_start_ = now;
                 lbt_not_before_ = now + cfg_.retry_jitter_ms * double(rng() % 1000) / 1000.0;
@@ -1980,6 +1993,7 @@ private:
     Hs hs_ = Hs::NONE;
     std::string hs_peer_, hs_amd_, term_reason_;
     double hs_scan_ms_ = 0;  // the call under way's scanning call, Tsc (0: single channel)
+    double hs_visit_ms_ = 0;  // the request under way is one channel of a round: its longest listen (0: not)
     bool hs_caller_ = false;
     bool hs_aqc_ = false;
     bool hs_aqc_refused_ = false;

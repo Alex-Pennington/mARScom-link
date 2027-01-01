@@ -22,6 +22,8 @@
 //   LINK ADDR [SCAN MS] [AMD TEXT]  ask for a link to ADDR; SCAN: ADDR may be scanning, so the call
 //                         opens with a scanning call MS long (Tsc, MIL-STD-188-141B A.5.5.3.1; at most
 //                         Ts max, 50 s) and waits Twr + Tt for the response; AMD: a message in the call
+//   LINK ADDR [SCAN MS] VISIT MS [AMD TEXT]  one channel of a round over several: one call, after a full
+//                         listen on this channel; FAILED "channel busy" when it is not clear in MS
 //   RELEASE ADDR          end the link to ADDR (a TWAS frame)
 //   ACTIVITY ADDR [MS]    traffic with ADDR: restart Twa, optionally with a longer preset
 //   SPECTRUM ON|OFF       subscribe to this channel’s audio spectrum on this connection
@@ -598,6 +600,21 @@ int main(int argc, char** argv) {
                 is >> rest;
                 for (auto& ch : rest) ch = char(std::toupper(ch));
             }
+            double visit_ms = 0;
+            if (verb == "LINK" && !many && rest == "VISIT") {
+                std::string ms;
+                is >> ms;
+                char* end = nullptr;
+                visit_ms = std::strtod(ms.c_str(), &end);
+                if (ms.empty() || *end || !std::isfinite(visit_ms) ||
+                    visit_ms < cfg.twt_ms + al::VISIT_MARGIN_MS || visit_ms > 60000) {
+                    c.out += "ERROR VISIT is Twt plus 500 to 60000 ms\n";
+                    return;
+                }
+                rest.clear();
+                is >> rest;
+                for (auto& ch : rest) ch = char(std::toupper(ch));
+            }
             if (verb == "POLL" && (!rest.empty() || !cfg.poll_lqa || !cfg.lqa)) {
                 c.out += "ERROR POLL requires enabled LQA polling and accepts only SCAN\n";
                 return;
@@ -632,7 +649,7 @@ int main(int argc, char** argv) {
             }
             logf("command %s %s%s%s", verb.c_str(), addr.c_str(), scan_ms > 0 ? " (scanning call)" : "", amd.empty() ? "" : " (with AMD)");
             ctl.link(addr, now, amd, scan_ms, resource.has_value(), resource.value_or(al::aqc::undeclared_resource),
-                     verb == "POLL");
+                     verb == "POLL", visit_ms);
         } else if (verb == "CHANNEL") {
             std::string receive, transmit, rx_mode, tx_mode, extra;
             al::aqc::MeetMe channel{};
