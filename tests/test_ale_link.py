@@ -743,6 +743,19 @@ class TxDirTest(unittest.TestCase):
             self.c.send(f"TXFAIL {fr['n']} test")
             self.assertIsNotNone(self.c.wait(r"^FAILED ", 3, start)[1])
 
+    def test_visit(self):
+        """LINK ... VISIT (one channel of a round): its limits are checked, and with no audio heard nothing keys."""
+        for bad in ("2499", "60001", "x", ""):
+            start = time.time()
+            self.c.send(f"LINK TSB VISIT {bad}")
+            self.assertIsNotNone(self.c.wait(r"^ERROR VISIT", 3, start)[1], bad)
+        start = time.time()
+        self.c.send("LINK TSB SCAN 784 VISIT 3000 AMD HELLO")
+        t, line = self.c.wait(r"^FAILED ", 6, start)
+        self.assertEqual(line, "FAILED TSB channel busy")
+        self.assertAlmostEqual(t - start, 3.0, delta=0.3)
+        self.assertIsNone(self.c.wait(r"^TX ", 0.1, start)[1])
+
     def test_frames_go_to_the_controller(self):
         import wave
         t0 = time.time()
