@@ -845,8 +845,15 @@ public:
     void own_key_over(double now) {
         if (tx_out_) return;
         listen_from_ = now + FEED_STALL_MS;
+        deaf_at_ = -1e18;  // that transmission explains the silence before
         if (diagnostic) diagnostic("station key over", true);
     }
+
+    // A driver with a receive input says so once (expect_sound), then each time it reads sound: audio that is not
+    // all digital zeros. No sound for FEED_STALL_MS is not a quiet channel: a call of our own wish cannot listen
+    // before it (A.5.4.7), and Twt starts when the sound is back. Answers in a handshake are not held.
+    void expect_sound() { sound_ = -1e18; }
+    void sound(double now) { sound_ = now; }
 
     std::function<void(const std::string&, bool include_level)> diagnostic;
 
@@ -1206,6 +1213,10 @@ public:
     void tick(double now) {
         try_grant(now);
         if (busy(now)) last_busy_ = now;
+        if (sound_ && now - *sound_ >= FEED_STALL_MS) {
+            listen_from_ = std::max(listen_from_, now);
+            if (!tx_out_ && !held_) deaf_at_ = now;
+        }
         if (!frame_.empty() && frame_over(now)) finish_frame(now);
         // Wait for activity (A.5.5.3.5.2).
         if (cfg_.twa_ms > 0) {
@@ -1235,7 +1246,8 @@ public:
                     const std::string p = hs_peer_;
                     set_hs(Hs::NONE, now);
                     drop_request(p);
-                    fail(p, "channel busy", now);
+                    const bool deaf = deaf_at_ >= lbt_start_ && last_busy_ < lbt_start_;
+                    fail(p, deaf ? "no receive sound: the station cannot listen before it calls" : "channel busy", now);
                 } else if (!busy(now) && now - quiet_since() >= cfg_.twt_ms && now >= lbt_not_before_) {
                     send_call(now);
                 }
@@ -2007,6 +2019,8 @@ private:
     bool hs_poll_ = false, hs_poll_reply_ = false;
     unsigned tries_ = 0;
     double lbt_start_ = 0, lbt_not_before_ = 0, deadline_ = 0, last_tx_end_ = -1e18;
+    std::optional<double> sound_;  // the newest sound read (sound()); empty: the driver has no receive input
+    double deaf_at_ = -1e18;       // the last tick with no sound that nothing of ours explains
     double listen_from_ = -1e18;  // the channel's audio, after the last dial change or other transmission of ours
     std::optional<ReplyStart> reply_;  // the response to the call under way: where it started
     bool last_tx_played_ = false;      // last_tx_end_ is the player's start plus the frame's length

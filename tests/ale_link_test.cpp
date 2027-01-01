@@ -1425,6 +1425,57 @@ static void test_own_key() {
     }
 }
 
+// A receive input that delivers nothing, or digital zeros, is not a quiet channel: no call of our own wish goes
+// out (MIL-STD-188-141B A.5.4.7). The driver reports sound with sound(); here from T on, every `step` ms.
+static void test_no_receive_sound() {
+    std::printf("no receive sound:\n");
+    const double T = 10000, twt = al::Config{}.twt_ms, stall = al::FEED_STALL_MS;
+    const std::string why = "no receive sound: the station cannot listen before it calls";
+    {
+        auto c = config("TSA");
+        c.busy_max_ms = 8000;
+        DialRun r(c);
+        r.ctl.expect_sound();
+        r.run_until(T);
+        r.ctl.link("TSB", r.t);
+        r.run_until(T + 30000);
+        CHECK(r.keyed.empty() && r.failed.size() == 1 && r.failed[0].second == why &&
+              r.failed[0].first <= T + c.busy_max_ms + stall + twt + 20,
+              "never any sound: not keyed, failed with the reason at %.0f: %s",
+              r.failed.empty() ? -1 : r.failed[0].first - T, r.failed.empty() ? "-" : r.failed[0].second.c_str());
+    }
+    for (double step : {10.0, 900.0, 5000.0}) {  // sound every `step` ms; 5000: gaps longer than FEED_STALL_MS
+        DialRun r;
+        r.ctl.expect_sound();
+        for (double t = 10; t <= T; t += step) r.run_until(t), r.ctl.sound(r.t);
+        r.ctl.link("TSB", r.t);
+        const double asked = r.t;
+        for (double t = asked + 10; t < asked + 4000; t += step) r.run_until(t), r.ctl.sound(r.t);
+        if (step < stall)
+            CHECK(!r.keyed.empty() && r.keyed.front() <= asked + 20, "gaps of %.0f ms hold nothing", step);
+        else
+            CHECK(r.keyed.empty(), "gaps of %.0f ms: not keyed", step);
+    }
+    {
+        DialRun r;  // the sound comes back: Twt from then
+        r.ctl.expect_sound();
+        r.run_until(T);
+        r.ctl.link("TSB", r.t);
+        r.run_until(T + 5000);
+        CHECK(r.keyed.empty(), "no sound: not keyed");
+        const double back = r.t;
+        while (r.t < back + 6000) r.ctl.sound(r.t), r.run_until(r.t + 10);
+        CHECK(!r.keyed.empty() && r.keyed.front() >= back + twt - 20 && r.keyed.front() <= back + twt + 40,
+              "keyed %.0f ms after the sound came back", r.keyed.empty() ? -1 : r.keyed.front() - back);
+    }
+    // The called station reads no sound at all: its answer goes out at its time.
+    Sim s(config("TSA"), config("TSB"), 10, 1);
+    s.b.ctl.expect_sound();
+    s.run_until(3000);
+    s.a.ctl.link("TSB", s.t);
+    CHECK(s.run_until(20000, [&] { return s.a.ctl.linked("TSB") && s.b.ctl.linked("TSA"); }), "answer not held");
+}
+
 static void test_lqa_poll() {
     auto ca = config("TSA"), cb = config("TSB");
     ca.poll_lqa = cb.poll_lqa = true;
@@ -1762,6 +1813,7 @@ int main(int argc, char** argv) {
     test_busy();
     test_dial_change();
     test_own_key();
+    test_no_receive_sound();
     test_floor_after_key();
     test_crossed();
     test_not_keyed();
