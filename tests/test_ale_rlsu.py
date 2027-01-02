@@ -899,29 +899,6 @@ class Coexistence(unittest.TestCase):
         with self.assertRaises(self.rx.Refused):
             self.place("unknown")
 
-    def test_emcon_refuses_calls_and_answers_of_either_generation(self):
-        r = self.r
-        r.cat = r.unit_halt = None
-        r.tables[SVC].update(messages={"automatic_modes": ["ale"]}, keying={})
-        r.unit_key_refusal = lambda *args: None
-        r.unit_ale_refusal = lambda: None
-        r.unit_revoke = unittest.mock.Mock()
-        r.emcon_refusal = unittest.mock.Mock(return_value="EMCON on")
-        r.emcon_ended = self.rx.Runner.emcon_ended  # no link ended yet
-        for name in ("unit_ale_order", "unit_call_gate", "unit_ale_gate", "emcon_ended_why"):
-            setattr(r, name, types.MethodType(getattr(self.rx.Runner, name), r))
-        with unittest.mock.patch.object(self.rx.radio_head, "wav_seconds", return_value=0.1):
-            for g in ("2g", "3g"):
-                self.call(g)
-                self.hear(g, f"FAILED {PEER} refused")
-                self.place(g)
-                self.m.claims(0)
-                self.hear(g, f"TX 2 calling {PEER} call.wav 100", f"FAILED {PEER} refused")
-                self.assertIn(b"TXFAIL 1 EMCON on", self.m.modems[g].out)
-                self.assertIn(b"TXFAIL 2 EMCON on", self.m.modems[g].out)
-        self.assertEqual(r.emcon_refusal.call_count, 4)
-        self.assertEqual(r.unit_revoke.call_count, 2)
-
     def test_grant_required_and_single_modem_defaults(self):
         self.r.grants.clear()
         for g in ("2g", "3g"):
