@@ -1232,12 +1232,13 @@ public:
         for (auto it = requests_.begin(); it != requests_.end(); ++it) {
             if (it->peer == peer) {
                 requests_.erase(it);
-                // The call being listened for ends here: else its listen runs on and it keys after FAILED,
-                // with the released call's AMD and scan time.
-                const bool listening = hs_ == Hs::LBT && hs_peer_ == peer;
-                if (listening) set_hs(Hs::NONE, now);
+                // The call under way ends here, listening, calling, waiting or acknowledging: else it keys after
+                // FAILED (the call, its retry or its acknowledgment), with the released call's AMD and scan time.
+                const bool current = hs_caller_ && hs_peer_ == peer &&
+                    (hs_ == Hs::LBT || hs_ == Hs::CALL_TX || hs_ == Hs::WAIT_RESPONSE || hs_ == Hs::ACK_TX);
+                if (current) end_released_call(now);
                 fail(peer, "released before linking", now);
-                if (listening) {
+                if (current) {
                     try_grant(now);
                     start_next(now);
                 }
@@ -1341,6 +1342,15 @@ public:
     void on_tx_done(double t_end, bool played = false) {
         if (!tx_out_) return;
         tx_out_ = false;
+        // The frame of a released call has played to its end: its answer may now come, and an acknowledgment
+        // that went out has made the link at the far station, which is ended.
+        if (released_until_ == PENDING) released_until_ = t_end + released_window_;
+        // After a silence in which the far station reads the acknowledgment as a frame of its own.
+        for (auto& t : released_links_) {
+            t.not_before = t_end + TDRW;
+            terms_.push_back(std::move(t));
+        }
+        released_links_.clear();
         last_tx_end_ = t_end;
         last_tx_played_ = played;
         last_busy_ = std::max(last_busy_, t_end);
@@ -1440,6 +1450,8 @@ public:
     void on_tx_failed(double now, const std::string& why) {
         if (!tx_out_) return;
         tx_out_ = false;
+        if (released_until_ == PENDING) released_.clear();  // not on the air: no answer comes
+        released_links_.clear();
         last_busy_ = std::max(last_busy_, now);
         const std::string p = hs_peer_;
         push({Event::TX_END, p, std::string(hs_name(hs_)) + " (not keyed)", false, {}, {}, now});
@@ -1741,14 +1753,14 @@ private:
             set_hs(Hs::TERM_TX, now);
             if (hs_aqc_) {
                 auto words = aqc::make_unit_departure(p, cfg_.self);
-                tx_ = TxFrame{std::move(*words), now};
+                tx_ = TxFrame{std::move(*words), std::max(now, term.not_before)};
                 return;
             }
             // "TO JOE, TO JOE, TWAS SAM" (A.5.5.3.5).
             std::vector<uint32_t> w = leading_call(p);
             auto c = address_words(PreambleType::TWAS, cfg_.self);
             w.insert(w.end(), c.begin(), c.end());
-            tx_ = TxFrame{w, now};
+            tx_ = TxFrame{w, std::max(now, term.not_before)};
             return;
         }
         if (requests_.empty()) return;
@@ -1810,8 +1822,38 @@ private:
         return w;
     }
 
+    // The caller's handshake under way is released. A frame on the air plays on; nothing follows it but, after
+    // an acknowledgment, the end of the link.
+    void end_released_call(double now) {
+        if ((hs_ == Hs::CALL_TX || hs_ == Hs::WAIT_RESPONSE) && !tx_) {
+            released_ = kind_ == CallKind::individual ? Members{hs_peer_} : members_;
+            if (hs_ == Hs::WAIT_RESPONSE) released_until_ = deadline_;
+            else {
+                released_until_ = PENDING;
+                released_window_ = kind_ != CallKind::individual
+                    ? slot_edges(kind_, members_, cfg_.self, cfg_.lqa).back()
+                    : cfg_.twr_ms + (hs_scan_ms_ > 0 ? cfg_.tt_ms : 0.0) + TDRW + cfg_.end_ms;
+            }
+        }
+        // An acknowledgment on the air: the far station holds the link. End it as a link is ended (A.5.5.3.5);
+        // no UNLINKED follows ("expired"), the call is reported FAILED. A poll's TWAS leaves no link.
+        if (hs_ == Hs::ACK_TX && tx_out_) {
+            if (kind_ == CallKind::individual) {
+                if (!hs_poll_) released_links_.push_back({hs_peer_, hs_aqc_, true});
+            } else if (!return_scan_) {
+                for (const auto& [slot, reply] : replies_) released_links_.push_back({reply.from, false, true});
+            }
+        }
+        tx_.reset();
+        set_hs(Hs::NONE, now);
+    }
+
     void send_call(double now) {
         ++tries_;
+        // A new call to a released station: what it sends now answers this one.
+        released_.erase(std::remove_if(released_.begin(), released_.end(), [&](const std::string& p) {
+            return p == hs_peer_ || std::find(members_.begin(), members_.end(), p) != members_.end();
+        }), released_.end());
         if (hs_aqc_) {
             const auto pairs = static_cast<unsigned>(std::ceil(hs_scan_ms_ / (2 * TRW)));
             auto words = aqc::make_unit_call(hs_peer_, cfg_.self, pairs, hs_aqc_resource_, 15);
@@ -2125,6 +2167,13 @@ private:
             return;
         }
         const bool to_me = std::find(f.to.begin(), f.to.end(), cfg_.self) != f.to.end();
+        // The answer to a released call reads like a call to us. It gets neither an acknowledgment (A.5.5.3.4:
+        // the operator directs otherwise) nor an answer of its own.
+        if (to_me && f.t_first_end <= released_until_ &&
+            std::find(released_.begin(), released_.end(), f.from) != released_.end()) {
+            push({Event::STATE, f.from, "answer to a released call: not acknowledged", false, {}, {}, now});
+            return;
+        }
         if (!has_aqc && hs_ == Hs::WAIT_ACK && kind_ != CallKind::individual) {
             if (f.from != hs_peer_ || f.t_first_end > first_word_limit() || f.to.empty() ||
                 !std::all_of(f.to.begin(), f.to.end(), individual)) return;
@@ -2330,8 +2379,15 @@ private:
         std::string peer;
         bool aqc;
         bool expired;
+        double not_before = 0;
     };
     std::deque<Termination> terms_;
+    // After a release (end_released_call): whose answer is not acknowledged, and until when its first word may
+    // start; the links an acknowledgment then on the air makes, ended when it has left.
+    static constexpr double PENDING = 1e18;  // the released call's frame is still on the air
+    Members released_;
+    double released_until_ = -1e18, released_window_ = 0;
+    std::vector<Termination> released_links_;
     std::map<std::string, Link> links_;
     std::vector<Event> events_;
 };

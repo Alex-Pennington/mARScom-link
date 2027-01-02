@@ -660,16 +660,100 @@ void test_release_listening() {
         CHECK(s.a.ctl.state() == al::Controller::Hs::LBT && s.a.ctl.hs_peer() == "TSB", "the next call listens");
         CHECK(s.run_until(s.t + 20000, [&] { return s.a.ctl.linked("TSB"); }), "and links");
     }
-    {
-        // After the frame is handed out, as built (not changed here): FAILED is reported and the call goes on.
-        Sim s(ca, config("TSB"), 10, 35);
+}
+
+// RELEASE after the call's frame was handed out: the frame plays, then nothing more for that call (no retry, no
+// acknowledgment, no link), one FAILED, and the next call is its own. An acknowledgment already on the air is
+// followed by the end of the link.
+void test_release_handed_out() {
+    std::printf("release after the frame is handed out:\n");
+    using Hs = al::Controller::Hs;
+    auto count = [](const Station& s, al::Event::Kind k) {
+        int n = 0;
+        for (auto& e : s.events) n += e.kind == k;
+        return n;
+    };
+    // Released when A is in `when`, with B there or not.
+    struct Case {
+        const char* what;
+        Hs when;
+        bool on_air, b_there;
+        size_t a_frames;
+    };
+    const Case cases[] = {{"call on the air", Hs::CALL_TX, true, true, 1},
+                          {"call on the air, nobody there", Hs::CALL_TX, true, false, 1},
+                          {"awaiting the response", Hs::WAIT_RESPONSE, false, true, 1},
+                          {"acknowledgment waiting to be keyed", Hs::ACK_TX, false, true, 1},
+                          {"acknowledgment on the air", Hs::ACK_TX, true, true, 3}};
+    unsigned seed = 40;
+    for (const auto& c : cases) {
+        Sim s(config("TSA"), config("TSB"), 10, ++seed);
+        s.b.present = c.b_there;
         s.run_until(3000);
         s.a.ctl.link("TSB", s.t);
-        s.run_until(s.t + 30000, [&] { return s.a.ctl.state() == al::Controller::Hs::CALL_TX; });
+        const bool there = s.run_until(s.t + 30000, [&] { return s.a.ctl.state() == c.when && s.a.keyed() == c.on_air; });
+        CHECK(there, "%s: reached", c.what);
         s.a.ctl.release("TSB", s.t);
-        s.run_until(s.t + 15000);
-        std::printf("  released while the call is on the air: FAILED %d, A keyed %zu, linked %s\n", failed(s.a),
-                    s.a.tx_spans.size(), s.a.ctl.linked("TSB") ? "yes" : "no");
+        CHECK(s.a.ctl.state() == Hs::NONE, "%s: no handshake left", c.what);
+        s.run_until(s.t + 25000);
+        CHECK(s.a.tx_spans.size() == c.a_frames, "%s: A keyed %zu, want %zu", c.what, s.a.tx_spans.size(), c.a_frames);
+        CHECK(count(s.a, al::Event::FAILED) == 1 && count(s.a, al::Event::LINKED) == 0 &&
+              count(s.a, al::Event::UNLINKED) == 0, "%s: FAILED %d, LINKED %d, UNLINKED %d", c.what,
+              count(s.a, al::Event::FAILED), count(s.a, al::Event::LINKED), count(s.a, al::Event::UNLINKED));
+        CHECK(!s.a.ctl.linked("TSB") && !s.b.ctl.linked("TSA"), "%s: no link is left", c.what);
+    }
+    {
+        // A new call to the same station, asked while the released one is on the air: its own text and scan.
+        al::Config ca = config("TSA");
+        Sim s(ca, config("TSB"), 10, 51);
+        s.run_until(3000);
+        s.a.ctl.link("TSB", s.t, "OLD TEXT");
+        s.run_until(s.t + 30000, [&] { return s.a.keyed(); });
+        s.a.ctl.release("TSB", s.t);
+        s.a.ctl.link("TSB", s.t, "NEW TEXT", 784);
+        CHECK(s.run_until(s.t + 40000, [&] { return s.a.ctl.linked("TSB") && s.b.ctl.linked("TSA"); }), "links");
+        s.run_until(s.t + 500);
+        std::string last_amd;
+        int olds = 0;
+        for (auto& e : s.b.events)
+            if (e.kind == al::Event::AMD) {
+                last_amd = e.text;
+                olds += e.text.find("OLD") != std::string::npos;
+            }
+        CHECK(olds == 1 && last_amd.find("NEW") != std::string::npos, "old once (%d), then new (%s)", olds,
+              last_amd.c_str());
+        CHECK(s.a.tx_spans.size() == 3, "old call, new call, acknowledgment (%zu)", s.a.tx_spans.size());
+        if (s.a.tx_spans.size() == 3) {
+            CHECK(s.a.tx_spans[1].first - s.a.tx_spans[0].second >= ca.twt_ms - 1, "its own listening time");
+            CHECK(s.a.tx_spans[1].second - s.a.tx_spans[1].first >
+                  s.a.tx_spans[0].second - s.a.tx_spans[0].first + 700, "its own scan time");
+        }
+        CHECK(count(s.a, al::Event::FAILED) == 1 && count(s.a, al::Event::LINKED) == 1, "one FAILED, one LINKED");
+    }
+    {
+        // TXFAIL for the released call's frame: nothing more is said of it, and the queued call starts.
+        al::Controller ctl(config("TSA"));
+        double t = 0;
+        auto step = [&] {
+            t += 10;
+            ctl.tick(t);
+        };
+        ctl.link("TSB", t);
+        bool keyed = false;
+        while (t < 10000 && !keyed) {
+            step();
+            keyed = ctl.take_tx(t).has_value();
+        }
+        CHECK(keyed, "the call is handed out");
+        ctl.release("TSB", t);
+        ctl.link("TSC", t);
+        CHECK(ctl.state() == Hs::NONE, "waits for the frame's end");
+        ctl.take_events();
+        ctl.on_tx_failed(t, "no claim");
+        int failed = 0;
+        for (auto& e : ctl.take_events()) failed += e.kind == al::Event::FAILED;
+        CHECK(failed == 0, "no second FAILED");
+        CHECK(ctl.state() == Hs::LBT && ctl.hs_peer() == "TSC", "the next call listens");
     }
 }
 
@@ -1905,6 +1989,7 @@ int main(int argc, char** argv) {
     test_extended();
     test_busy();
     test_release_listening();
+    test_release_handed_out();
     test_dial_change();
     test_own_key();
     test_no_receive_sound();
