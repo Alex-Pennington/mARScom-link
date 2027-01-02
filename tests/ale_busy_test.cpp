@@ -670,13 +670,12 @@ void zeros_feed() {
     CHECK(ctl.held(), "a hold is granted, as before");
 }
 
-// The two-station stand of 2027-01-02: its air has no noise, so the receive audio is digital zeros until the far
-// station's 110A (12 s, RMS about 7700). A level floor taken from the first block heard IS the signal: the channel
-// read clear 7 s into it, at this station's own dial change, and it went on the air over the far station.
-void stand_110a() {
-    std::printf("a strong 110A out of digital silence, a dial change or a start in it:\n");
+// A made case: digital zeros, then a strong 110A (12 s). A level floor taken from the first block heard IS the
+// signal, and the channel reads clear while it is on the air.
+void first_signal_after_silence() {
+    std::printf("a strong 110A as the first sound after digital silence:\n");
     constexpr double SNR = 29.4;  // RMS about 7700 against the noise figure this file scales by
-    // mode 0: a dial change 7 s into the signal; 1: ale-link starts there; 2: the stand's own way, a burst before
+    // mode 0: a dial change 7 s into the signal; 1: ale-link starts there; 2: a burst before
     // this one (a level floor learned from it), zeros, and a call asked just as the next burst begins.
     for (int mode : {0, 1, 2}) {
         Air air(23);
@@ -757,7 +756,7 @@ int main(int argc, char** argv) {
     override_one_call();
     override_visit();
     zeros_feed();
-    stand_110a();
+    first_signal_after_silence();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

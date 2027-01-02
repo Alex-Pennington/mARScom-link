@@ -53,8 +53,10 @@
 //                         The display says more than the decision: with no-audio a call or a HOLD is decided as
 //                         before this detector (a call waits only by "no receive sound"; a HOLD is granted), so
 //                         that the detector's repair adds no new way to refuse a call.
-//                         So on a noise-free stand a HOLD is granted in the silence between bursts, as
-//                         before, and waits during a burst.
+//                         So where the receive audio is digital zeros between bursts, a HOLD is granted in the
+//                         silence, as before, and waits during a burst. A HOLD is asked only by a message that
+//                         rides an ALE link and by the 5066 node; a plain message with no link asks none, and
+//                         this detector has no part in it.
 //   HOLD                  the station's modem wants the radio: answered HELD once nothing of
 //                         ours is on the air, no handshake of ours is under way and the
 //                         channel is clear (no level over the floor, no frame arriving); until
