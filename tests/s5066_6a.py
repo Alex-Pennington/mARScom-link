@@ -100,6 +100,10 @@ GAP_S = 1.5               # silence between bursts in a key
 ID_GAP_S = 1.0            # after the identification burst
 PAD_S = 0.2               # silence at each end of a key (gale-tx's lead and tail)
 MARGIN_S = 0.25           # capture kept each side of a burst when it is cut out
+# An idle receiver's noise, as dB under the transmit level (about -33 dBFS): the noise of the
+# simulated capture, so the capture's noise around a replayed burst does not read as a busy
+# channel. ale-link takes digital zeros as no receive sound and makes no call (A.5.4.7).
+IDLE_SNR_DB = 20.0
 
 
 def scratch(prefix):
@@ -249,7 +253,7 @@ class RecSide(srelay.StationSide):
     per program, with the relay block it began and ended in."""
 
     def __init__(self, name, ports, labels):
-        super().__init__(name, ports, None, 1)
+        super().__init__(name, ports, IDLE_SNR_DB, 1 if name == "a" else 2)  # a fixed noise seed
         self.labels = labels
         self.block = 0
         self.cur = [None] * len(ports)
@@ -349,14 +353,18 @@ class ScriptSide:
     def finished(self):
         return len(self.started) == len(self.script) and not self.active
 
+    def noise(self):
+        return np.zeros(BLOCK)   # its receiver is not a program: nothing hears it
+
     def give_rx(self, x):
         pass
 
 
 class Relay:
-    """Two sides, real time, one 10 ms block each way per tick; no noise (the channel is
-    clean in a render, and is the capture itself in a replay). Half duplex: a keyed side's
-    receiver gets silence."""
+    """Two sides, real time, one 10 ms block each way per tick. A side hears the far side's
+    audio as it is (clean in a render, the capture itself in a replay), and a low steady noise
+    while neither side is keyed, as a quiet channel gives. Half duplex: a keyed side's own
+    receiver is muted and gets digital zeros, which ale-link's busy check skips."""
 
     def __init__(self, a, b, live=None, script=None):
         self.a, self.b, self.live, self.script = a, b, live, script
@@ -398,8 +406,8 @@ class Relay:
                 s.key_events.append((self.n, k))
         if ka and kb:
             self.both_keyed += 1
-        self.a.give_rx(np.zeros(BLOCK) if ka or xb is None else xb)
-        self.b.give_rx(np.zeros(BLOCK) if kb or xa is None else xa)
+        for s, own, far in ((self.a, ka, xb), (self.b, kb, xa)):
+            s.give_rx(np.zeros(BLOCK) if own else s.noise() if far is None else far)
 
 
 # ---------------------------------------------------------------- stations
