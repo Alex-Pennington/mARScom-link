@@ -485,7 +485,8 @@ public:
     }
 
     bool tone() const { return peak_ > PEAK_RATIO; }
-    bool flat_envelope() const { return kurt_.size() >= KURT_MIN_BLOCKS && median_kurt_ < KURT_MAX; }
+    bool ready() const { return kurt_.size() >= KURT_MIN_BLOCKS; }  // enough audio for both tests
+    bool flat_envelope() const { return ready() && median_kurt_ < KURT_MAX; }
     bool signal() const { return tone() || flat_envelope(); }
     double tone_hz() const { return tone_hz_; }
     double peak() const { return peak_; }
@@ -711,6 +712,9 @@ public:
                        bool block_owed = false) const {
         const auto s = state(now, transmitting, receiving, counted_from, block_owed);
         if (s.heard == Channel::unknown) return std::string("chan=unknown why=") + s.why;
+        // For the display only "clear" means clear: not before the spectrum test has its blocks again (after our
+        // key or a mute). A call is not held by this: Twt outlasts it.
+        if (s.heard == Channel::clear && !shape_.ready()) return "chan=unknown why=no-floor";
         const char* word = s.heard == Channel::busy ? "busy" : "clear";
         if (!s.level_known) return std::string("chan=") + word;
         char b[48];

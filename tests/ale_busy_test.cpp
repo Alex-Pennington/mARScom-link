@@ -240,6 +240,10 @@ void table(bool check) {
         std::printf("  %-12s %2.0f dB: %.3f (required %.2f)\n", name(r.k), r.snr, p, r.need);
         if (check) CHECK(p >= r.need, "%s at %.0f dB: %.3f", name(r.k), r.snr, p);
     }
+    // Where 0.80 is reached (PSK at 0 dB misses it).
+    for (Kind k : {Kind::psk110, Kind::psk1200})
+        for (double snr : {1.0, 2.0, 3.0})
+            std::printf("  curve %-12s %2.0f dB: %.3f\n", name(k), snr, detection(k, snr, 200));
     Air air(3);
     air.run(3000, nullptr, 0, 1, [] {});
     const double fa = air.busy_share(1800000, nullptr, 0);
@@ -589,7 +593,9 @@ void late_and_start() {
             c.ctl.tick(c.air.t);
             if (first < 0 && status(c.air.level, c.ctl, c.air.t, false, 0).rfind("chan=clear", 0) == 0) first = c.air.t - at;
         });
-        CHECK(first >= al::FEED_STALL_MS - 10, "%s: first clear %.0f ms after", dial ? "dial change" : "key over", first);
+        // After a key the spectrum test has its 1 s of blocks 250 ms after it at the earliest.
+        CHECK(first >= (dial ? al::FEED_STALL_MS : 1250) - 10, "%s: first clear %.0f ms after",
+              dial ? "dial change" : "key over", first);
     }
     {
         Call c;
