@@ -124,6 +124,18 @@ TWA_WHY = "no activity for Twa"
 TWAS_WAIT_S = 10.0
 AQC_UNDECLARED_RESOURCE = 15  # MIL-STD-188-141B Appendix A, Table A-XXXIX
 
+# A round: a 2G individual call that goes on to the next channel (MIL-STD-188-141B A.5.5.2.3, A.5.5.3.1). One claim
+# covers the round and holds its list, so what ends the claim ends the round. Nothing is added to the list or reordered
+# after the operator's y.
+ROUND_MAX_S = 300             # no round is longer than this, whatever the list
+ROUND_VISIT_MS = 6000         # a channel not clear in this is busy: skipped, and visited once more after the others
+ROUND_TUNE_S = 15.0           # the tuner must answer within this on each channel
+ROUND_TUNE_ALLOW_S = 5.0      # the tune's share of a visit in the time limit
+ROUND_REPLY_ALLOW_S = 20.0    # the wait, the response, the acknowledgment and their key overhead, likewise
+TRW_S = 0.392                 # the redundant word (Table A-XV)
+ROUNDS_KEPT = 20
+EMCON_ON = "EMCON is on"      # gale_rx and gale-key refuse a key with these words
+
 CONNECT_S = 5.0               # ale-link's control socket must answer within this of its start
 RESTART_S = 10.0              # after ale-link ends or fails to start, the next try
 FEED_RESTART_S = 2.0          # after the receive feed ends (no packets for 2 s), the next try
@@ -418,6 +430,9 @@ class Manager:
         self.next_try = 0.0
         self.alts = {}     # frame number: the other reply's WAV, announced with a prepared RLSU reply (TX alt=)
         self.frames = {}   # frame number: {"claim", "file", "peer", "state"} while gale-key keys it
+        # The frames still being keyed when ale-link stopped: their key's end is still to come. A new ale-link counts
+        # its frames from 1 again, but none is ordered under a claim that is still keyed (frame_refusal).
+        self.stopped = {}
         # claim: an ALE frame that waits for the ARQ frame withdrawn for it (on_tx, arq_over): {"arq", "tx", "since"}
         self.after_arq = {}
         self.lqa_memory = {}  # (service, peer, channel): (monotonic time, directional measurements or failed)
@@ -434,6 +449,7 @@ class Manager:
         self.heard_mono = None  # the last line from ale-link (time.monotonic()), while a claim holds a link
         self.status_at = 0.0    # the next STATUS asked of ale-link while a claim holds a link
         self.missing = {}       # peer: STATUS replies running that did not list a linked claim's peer
+        self.rounds = []        # the rounds, newest first: each {"view": what the status shows, and its private state}
         self.clock = time.monotonic  # the liveness bound's clock (the tests give their own)
 
     # -- settings
@@ -599,6 +615,7 @@ class Manager:
                 self.fail_proc(bad)
                 break
         self.sync_local_tx()
+        self.round_watch(mono)
         self.claims(mono)
         arq = getattr(self.r, "arq", None)
         for c in list(self.r.claims.values()):  # the end key's BREAK over: its TWAS now
@@ -622,7 +639,257 @@ class Manager:
 
     def holds_link(self, c):
         """True when claim c holds a link: 141B ends it, or the liveness bound, never its age (gale_rx's hold_s)."""
-        return bool(c.get("to")) and c.get("ale") in LINK_STATES
+        return bool(c.get("to")) and (c.get("ale") in LINK_STATES or self.round_live(c) is not None)
+
+    # -- a round: the call goes on to the next channel when one does not answer
+    def scan_dials(self, svc):
+        """The dials of service svc's scan set (its prearranged channels, A.5.5.2.3.3), or an empty set when the
+        network does not scan: a called station that stays on one channel is not found on another."""
+        table = self.r.tables.get(svc)
+        if scan_set is None or table is None or not self.r.local_dir():
+            return set()
+        rel = table["receive"]["scan_plan"]
+        if rel.endswith(".txt"):
+            return set()
+        try:
+            plan = scan_set.merge_plan.read_plan(
+                scan_set.under_station(os.path.dirname(self.r.local_dir()), rel, "scan_plan"), svc)
+        except (scan_set.ScanError, scan_set.merge_plan.PlanError):
+            return set()
+        return set(plan["dials"]) if plan["scan_rate"] else set()
+
+    def round_usable(self, svc, label, dials):
+        """(row, None) when an operator's 2G call in svc may go on channel label now, else (None, why)."""
+        row, why = self.r.channel_of(svc, label)
+        why = why or self.channel_refusal(row, "2g")
+        if why is None and int(round(row["dial_hz"])) not in dials:
+            why = f"channel `{label}` is not in the service's scan set"
+        if why is None and row.get("ale_role") in ("data", "voice"):
+            why = f"channel `{label}` is a traffic channel, not a calling channel"
+        if why is None and self.r.pick_radio(row)[0] != self.radio()[0]:
+            why = f"the ALE radio cannot key channel `{label}`"
+        why = why or self.r.table_refusal(self.r.tables[svc], row, {"control": "local", "standing": None})
+        return (None, why) if why else (row, None)
+
+    def round_visit_s(self, svc, to, amd_chars):
+        """The longest visit with a call, in seconds."""
+        words = lambda n: (n + 2) // 3
+        own = address_of(self.r.tables[svc], self.r.local_dir())[0] or "A" * 15
+        call = 2 * words(len(to)) + 1 + (1 + words(amd_chars) if amd_chars else 0) + words(len(own))
+        return (ROUND_TUNE_ALLOW_S + ROUND_VISIT_MS / 1000 + self.scan_call_ms(svc) / 1000 + call * TRW_S
+                + ROUND_REPLY_ALLOW_S)
+
+    def round_list(self, svc, to, amd_chars=0):
+        """({"channels", "calls_per_channel", "max_s"}, None), or (None, why): the channels a round to `to` would try,
+        in order (A.5.4.5.1): measured in both directions, best first; not measured; a recent failure last. Read only."""
+        why = self.claim_refusal(svc, "operator", to)
+        if why is None and (call_kind(to) != "individual" or not self.has_2g()):
+            why = "a call that goes on to the next channel is a 2G call to one station"
+        if why:
+            return None, why
+        now, age, dials = self.clock(), self.lqa_max_age(), self.scan_dials(svc)
+        ranked = []
+        for n, (label, rows) in enumerate(self.r.chans.items()):
+            if not any(row["service"] == svc for row in rows) or self.round_usable(svc, label, dials)[1]:
+                continue
+            stamp, pair = self.lqa_memory.get((svc, to, label), (None, None))
+            e = {"channel": label, "why": "not_measured", "age_s": None, "rx": None, "tx": None}
+            rank = (1,)
+            if age and stamp is not None and now - stamp <= age:
+                e["age_s"] = round(now - stamp, 1)
+                if pair is None:
+                    e["why"], rank = "recent_failure", (2,)
+                else:
+                    (rx_ber, rx_sinad), (tx_ber, tx_sinad) = pair
+                    e.update(why="measured", rx={"ber": rx_ber, "sinad": rx_sinad}, tx={"ber": tx_ber, "sinad": tx_sinad})
+                    rank = (0, rx_ber + tx_ber, max(rx_ber, tx_ber), -(rx_sinad + tx_sinad), -min(rx_sinad, tx_sinad),
+                            -stamp)
+            ranked.append((rank, n, e))
+        out = [e for _, _, e in sorted(ranked, key=lambda x: x[:2])]
+        busy = ROUND_TUNE_ALLOW_S + ROUND_VISIT_MS / 1000
+        limit = math.ceil(len(out) * (busy + self.round_visit_s(svc, to, amd_chars)))
+        return {"channels": out, "calls_per_channel": 1, "max_s": max(1, min(ROUND_MAX_S, limit))}, None
+
+    def round_refusal(self, svc, to, channels, max_s, amd_chars=0):
+        """None when a claim may carry this list (raw request values), else why. The order is the operator's, as shown:
+        it is not compared with the order of now, and never changed."""
+        if (not isinstance(channels, list) or len(channels) < 2
+                or not all(isinstance(x, str) and x for x in channels) or len(set(channels)) != len(channels)):
+            return "channels is a list of two or more different channel labels"
+        if type(max_s) is not int or not 1 <= max_s <= ROUND_MAX_S:
+            return f"round_max_s is 1 to {ROUND_MAX_S}"
+        why = self.claim_refusal(svc, "operator", to)
+        if why or call_kind(to) != "individual" or not self.has_2g():
+            return why or "a call that goes on to the next channel is a 2G call to one station"
+        dials = self.scan_dials(svc)
+        for label in channels:
+            why = self.round_usable(svc, label, dials)[1]
+            if why:
+                return f"the list of channels is not good now ({why}): ask again"
+        if self.round_visit_s(svc, to, amd_chars) > max_s:
+            return "round_max_s is too short for one call"
+        return None
+
+    def round_begin(self, c, channels, max_s):
+        """Put the round on claim c, before its first tune. The list and each channel's dial are fixed from here."""
+        view = {"claim": c["claim"], "to": c["to"], "service": c["service"], "state": "running", "end": None, "why": "",
+                "current": None, "of": len(channels), "calls_per_channel": 1, "max_s": max_s, "started": "", "at": "",
+                "channels": [{"channel": x, "result": "waits", "why": ""} for x in channels]}
+        d = {"view": view, "claim": c, "queue": list(channels), "again": [], "busy": set(), "max_s": max_s, "until": None,
+             "visit": 0.0, "called": False, "unknown": False, "noted": False,
+             "dials": {x: self.r.channel_of(c["service"], x)[0]["dial_hz"] for x in channels}}
+        c["round"] = d
+        self.rounds.insert(0, d)
+        del self.rounds[ROUNDS_KEPT:]
+
+    def round_live(self, c):
+        """Claim c's round while it runs, else None."""
+        d = c.get("round") if c is not None else None
+        return d if d is not None and d["view"]["end"] is None else None
+
+    def round_mark(self, d, result, why="", label=None):
+        for e in d["view"]["channels"]:
+            if e["channel"] == (label or d["view"]["current"]):
+                e.update(result=result, why=why)
+
+    def round_close(self, c, end, why):
+        """The round ends, once: nothing of its list is called from here on, whatever happens to the claim."""
+        d = self.round_live(c)
+        if d is None:
+            return
+        v = d["view"]
+        d["queue"], d["again"] = [], []
+        for e in v["channels"]:
+            if e["result"] in ("waits", "listening"):
+                e.update(result="not_tried", why=why)
+            elif e["result"] == "calling":
+                out = any(f["claim"] == c["claim"] for f in self.frames.values())
+                e.update(result="not_known" if out or d["unknown"] else "no_answer",
+                         why="the round ended during the call" if out else why)
+        v.update(state="ended", end=end, why=why, at=self.r.now_text())
+        self.r.log("ale-round", ok=end == "linked", kind=end, count=v["of"])
+
+    def round_end_kind(self, c, why):
+        return "emcon" if c["claim"] in getattr(self.r, "emcon_ended", ()) or EMCON_ON in (why or "") else None
+
+    def round_lost(self, d):
+        """Why the claim of a running round no longer carries it, or None. Reads only."""
+        c = d["claim"]
+        if c["claim"] in getattr(self.r, "emcon_ended", ()):
+            return EMCON_ON + ": it ended the call"
+        if c.get("release_after_key") is not None:
+            return "the call is ended: " + str(c["release_after_key"])
+        if c.get("granted") and self.r.claims.get(c["radio"]) is not c:
+            return "the controller ended the claim"
+        return None
+
+    def round_stopped(self, claim_id):
+        """None when claim_id has no round, or its round may still key (running, or linked); else why not. Changes
+        nothing: the order threads ask it just before an order leaves, also after the claim is gone."""
+        for d in list(self.rounds):
+            if d["view"]["claim"] != claim_id:
+                continue
+            end, why = d["view"]["end"], d["view"]["why"]
+            if end == "linked":
+                return None
+            if end is not None:
+                return why if end != "emcon" or EMCON_ON in why else f"{EMCON_ON}: {why}"
+            return self.round_lost(d)
+        return None
+
+    def round_finish(self, c, end, why):
+        """The round ends here with its claim. One outcome."""
+        self.round_close(c, end, why)
+        self.note(c, "failed", why)
+        self.r.release(c, "ALE: " + why)
+
+    def round_watch(self, mono):
+        """Each pass: a round whose claim is gone has ended, and no round passes its time limit."""
+        for d in self.rounds:
+            if d["view"]["end"] is not None:
+                continue
+            c, why = d["claim"], self.round_lost(d)
+            if why is None and not c.get("granted") and self.r.claim_by_id(c["claim"]) is not c:
+                why = "the controller ended the claim"
+            if why:
+                self.round_close(c, "emcon" if EMCON_ON in why else "stopped" if c.get("release_after_key") is not None
+                                 else "failed", why)
+            elif d["until"] is not None and mono > d["until"] and not c.get("keyed"):
+                why = "the time limit of the round is over"
+                if c.get("ale") == "linking":
+                    self.round_close(c, "failed", why)
+                    self.release(c, why)
+                else:
+                    self.round_finish(c, "failed", why)
+
+    def round_next(self, c, mono):
+        """The label to visit now, or None: not yet (a frame of the claim is not answered), or the round has ended."""
+        d = self.round_live(c)
+        if d is None or c.get("keyed") or any(f["claim"] == c["claim"] for f in self.frames.values()):
+            return None
+        why = self.round_lost(d)
+        if why:
+            return None  # round_watch closes it
+        if d["until"] is None:
+            d["until"] = mono + d["max_s"]
+            d["view"]["started"] = self.r.now_text()
+        if not d["queue"] and not d["again"]:
+            self.round_finish(c, "no_answer", "no answer on any channel")
+            return None
+        if mono + self.round_visit_s(c["service"], c["to"], len(c.get("amd") or "")) > d["until"]:
+            self.round_finish(c, "failed", "the time limit of the round leaves no time for the next call")
+            return None
+        label = (d["queue"] or d["again"]).pop(0)
+        d.update(visit=mono, called=False, unknown=False)
+        d["view"]["current"] = label
+        self.round_mark(d, "listening")
+        return label
+
+    def round_frame_refusal(self, c, state):
+        """Why a frame of claim c is not keyed for its round's sake, or None. The TWAS that ends a link may always go."""
+        if c is None or c.get("round") is None or state == "terminating":
+            return None
+        d, why = c["round"], self.round_stopped(c["claim"])
+        if why or d["view"]["end"] is not None:
+            return why
+        if c.get("ale") != "linking":
+            return "the round is between two channels"
+        label = c.get("ale_channel")
+        row, why = self.r.channel_of(c["service"], label)
+        if label != d["view"]["current"] or why or row["dial_hz"] != d["dials"].get(label):
+            return why or "the channel is not the one of the operator's list"
+        if state == "calling" and d["called"]:
+            return "a round makes one call on each channel"
+        return None
+
+    def round_on_failed(self, c, rest):
+        """FAILED on a round's channel. True when the round goes on: only after no response, or a busy channel
+        (A.5.5.3.1, A.5.5.2.3.2). A refusal (TWAS, A.5.5.3.3), a frame not keyed and every other fault end it."""
+        d = self.round_live(c)
+        if d is None or c.get("ale") != "linking":
+            return False
+        label = d["view"]["current"]
+        if d["unknown"] or any(f["claim"] == c["claim"] for f in self.frames.values()):
+            self.round_mark(d, "not_known", "it is not known if the call went out")
+            return False
+        if rest.startswith("no response"):
+            self.round_mark(d, "no_answer")
+        elif rest.startswith("channel busy"):
+            first = label not in d["busy"]
+            d["busy"].add(label)
+            self.round_mark(d, "busy", "" if first else "busy at both visits")
+            if first:
+                d["again"].append(label)
+        elif d["called"] and not rest.startswith("not keyed"):
+            self.round_mark(d, "answered" if rest.startswith("rejected") else "no_answer", rest)
+            return False
+        else:
+            self.round_mark(d, "not_tried", rest)
+            return False
+        if self.round_lost(d):
+            return False
+        c["ale"] = "next"  # claims() visits the next channel, or ends the round
+        return True
 
     def liveness(self, mono):
         """The bound on a stuck link (LINK_STATES): while a claim holds one, STATUS every STATUS_EVERY_S, and with no
@@ -771,6 +1038,7 @@ class Manager:
             self.proc = None
             self.r.log("ale-link-stop", ok=ok, why=why)
         self.why = why
+        self.stopped.update(self.frames)
         self.frames.clear()
         self.alts.clear()
         self.after_arq.clear()
@@ -822,11 +1090,19 @@ class Manager:
             return
         self.select(c.get("generation", self.default_generation()))
         state = c.get("ale")
-        if state is None:
+        d = self.round_live(c)
+        if c.get("round") is not None and d is None and state in (None, "next", "tuner", "start"):
+            return  # an ended round starts nothing more; its claim is on its way out
+        if state in (None, "next"):
             self.set_up(c)
         elif state == "tuner":
             if not self.r.tuner_busy():
                 c["ale"] = "start"
+            elif d is not None and mono - d["visit"] > ROUND_TUNE_S:
+                self.round_finish(c, "failed", "the tuner did not answer")
+                return
+        if d is not None and self.round_lost(d):
+            return
         if c.get("ale") == "start" and self.proc is not None and self.proc.connected() \
                 and self.proc.service == c["service"]:
             if c.get("call") == "anycall" and len(self.proc.address) > 6:
@@ -839,6 +1115,8 @@ class Manager:
             command = f"{verb} {c['to']}"
             if c["scan_call_ms"]:
                 command += f" SCAN {c['scan_call_ms']:.0f}"
+            if d is not None:
+                command += f" VISIT {ROUND_VISIT_MS}"
             if c.get("amd"):
                 # 141B A.5.5.3, Figure A-29: ale-link puts AMD in the message section before TIS.
                 command += " AMD " + c["amd"]
@@ -847,7 +1125,7 @@ class Manager:
             self.proc.send(command)
             self.r.log("ale-link-asked", kind=c["kind"], service=c["service"], channel=c["ale_channel"],
                        scan_call_ms=c["scan_call_ms"])
-        if c.get("ale") == "start" and mono - c["since_mono"] > CONNECT_S + RESTART_S + 5:
+        if c.get("ale") == "start" and mono - (d["visit"] if d is not None else c["since_mono"]) > CONNECT_S + RESTART_S + 5:
             self.note(c, "failed", self.why or "ale-link did not start")
             self.r.release(c, "ALE: " + (self.why or "ale-link did not start"))
 
@@ -927,7 +1205,12 @@ class Manager:
         tuned and read back as a send's (send sequence steps 1 and 3 to 5); then ale-link."""
         svc = c["service"]
         table = self.r.tables.get(svc)
-        label = c.get("channel") or (not c.get("call") and self.lqa_channel(c, table)) or self.r.send_channel(svc)
+        if c.get("round") is not None:
+            label = self.round_next(c, self.clock())
+            if label is None:
+                return
+        else:
+            label = c.get("channel") or (not c.get("call") and self.lqa_channel(c, table)) or self.r.send_channel(svc)
         row, why = self.r.channel_of(svc, label) if label else (None, f"no channel for service {services.shown(svc)}")
         if why is None:
             why = self.channel_refusal(row, c.get("generation", self.default_generation()))
@@ -935,6 +1218,8 @@ class Manager:
             why = self.r.table_refusal(table, row, self.control(c))
         if why is None and c.get("follow_on_role") and not self.follow_on_candidates(c, label):
             why = "no eligible follow-on traffic channel"
+        if why is None and c.get("round") is not None and row["dial_hz"] != c["round"]["dials"].get(label):
+            why = f"channel `{label}` is not the channel of the operator's list any more"
         if why is None:
             why = self.r.claim_tune(c, row)
         if why:
@@ -951,6 +1236,10 @@ class Manager:
         UNLINKED. A claim not yet linking ends at once. break_first (the end key, r, at the station that called):
         with a 5066 physical link made on the link, its PHYSICAL LINK BREAK, reason 1, goes first, and the RELEASE
         waits for its CONFIRM or one link wait (tools/arq_ctl.py break_first, break_over; issue #90)."""
+        if self.round_live(c) is not None:
+            # The stop of the round, and not only of the channel in work.
+            kind = self.round_end_kind(c, why)
+            self.round_close(c, kind or "stopped", f"{EMCON_ON}: it ended the call" if kind else "stopped by the operator")
         if c.get("generation") in self.modems:
             self.select(c["generation"])
         if c.get("arq_break") is not None:
@@ -968,6 +1257,8 @@ class Manager:
             self.r.log("ale-release", kind=c["kind"], why=why)
             return False
         if c.get("ale") != "releasing":
+            if c.get("round") is not None and not c["round"]["noted"]:
+                self.note(c, "failed", c["round"]["view"]["why"])
             self.r.release(c, why)
             return True
         return False
@@ -991,6 +1282,11 @@ class Manager:
         call's end (reply_ms), Twr (twr_ms), the most it can read early (reply_early_ms; None: not bounded) and
         the terms not in it (reply_unmeasured), as ale-link
         reported them on LINKED (docs/ale-link.md, "The reply's start")."""
+        if c.get("round") is not None:
+            self.round_close(c, "linked" if result == "linked" else self.round_end_kind(c, why) or "failed", why)
+            if result != "linked" and not c["round"]["noted"] and c["round"]["view"]["end"] != "linked":
+                why = c["round"]["view"]["why"] or why  # the round's end, also when the modem words it otherwise
+            c["round"]["noted"] = True
         e = {"claim": c["claim"], "to": c.get("to"), "service": c["service"], "channel": c.get("ale_channel"),
              "role": "called" if c.get("owner") == "ale" else "caller", "result": result, "why": why,
              "at": self.r.now_text()}
@@ -1146,6 +1442,7 @@ class Manager:
                 self.refuse_frame(n, None, state, peer, path, "invalid or missed ALE response slot")
                 return
         why, c = None, self.claim_for(peer)
+        why = self.round_frame_refusal(c, state)
         if c is None and state == "responding":
             c, why = self.answer_claim(peer)
             if slotted and c:
@@ -1206,7 +1503,7 @@ class Manager:
                 why = "the claim ended while the frame waited for the ARQ frame's withdrawal"
             else:
                 why = self.answer_refusal(c, state, peer) if state == "terminating" and c.get("owner") == "ale" else None
-                why = why or self.frame_refusal(c, path)
+                why = why or self.round_frame_refusal(c, state) or self.frame_refusal(c, path)
             self.r.log("ale-frame-waited", ok=why is None, state=state,
                        wait_ms=round((time.monotonic() - w["since"]) * 1000.0, 1))
             if why:
@@ -1240,6 +1537,9 @@ class Manager:
         elif ctl["standing"] == ALE_FOLLOW_ON_MODE:
             order["ale_follow_on"] = {"to": self.proc.address, "peer": peer}
         self.frames[n] = {"claim": c["claim"], "file": path, "peer": peer, "state": state, "ms": ms}
+        if state == "calling" and self.round_live(c) is not None:
+            c["round"]["called"] = True
+            self.round_mark(c["round"], "calling")
         if state == "responding" and self.rlsu():
             got = self.called.get(peer) or ()
             end = got[2] if len(got) > 2 else None
@@ -1435,6 +1735,14 @@ class Manager:
             self.r.metadata.finish(("ale", n), rep, unit_times)
         f = self.frames.pop(n, None)
         if f is None:
+            f = self.stopped.pop(n, None)  # ale-link stopped during this frame: only the key's end is left
+            if f is not None:
+                c = self.r.claim_by_id(f["claim"])
+                if c is not None:
+                    self.key(c, False, self.audio_start(rep, unit_times))
+                self.r.remove_spool(f["file"])
+                if f.get("alt"):
+                    self.r.remove_spool(f["alt"])
             return
         c = self.r.claim_by_id(f["claim"])
         if c is not None:
@@ -1442,6 +1750,14 @@ class Manager:
             if unit_times is not None and f["state"] != "terminating":
                 c["unit_times"] = unit_times
         keyed = sent and rep is not None and rep.get("exit") == 0 and rep.get("keyed") is True
+        d = next((x for x in self.rounds if x["view"]["claim"] == f["claim"]), None)
+        if d is not None and f["state"] == "calling" and not keyed:
+            sure = not sent or isinstance(rep, dict) and rep.get("keyed") is False
+            d["unknown"] = not sure
+            if d["view"]["end"] is not None:
+                self.round_mark(d, "not_tried" if sure else "not_known", str((rep or {}).get("reason") or why or "")[:200])
+        elif d is not None and f["state"] == "calling" and d["view"]["end"] not in (None, "linked"):
+            self.round_mark(d, "no_answer", "the round ended during the call")
         lead = key_lead(rep, unit_times, f["state"]) if keyed else None
         if keyed and f["state"] == "responding":
             self.answer_keys += 1
@@ -1684,6 +2000,8 @@ class Manager:
                 self.begin_follow_on(c)
                 return
             c["ale"] = "linked"
+            if self.round_live(c) is not None:
+                self.round_mark(c["round"], "answered")
             self.note(c, "linked", "")
         self.r.log("ale-linked", ok=True, kind=role, service=self.proc.service if self.proc else None)
         if c is None:  # a link no claim holds (its claim ended): end it
@@ -1726,6 +2044,8 @@ class Manager:
             return  # the link's end is noted already; this is ale-link's word on its courtesy TWAS
         if word == "FAILED" and c.get("ale") == "linking" and rest.startswith("no response"):
             self.remember_lqa(c, None)
+        if word == "FAILED" and self.round_on_failed(c, rest):
+            return
         self.note(c, "released" if word == "UNLINKED" else "failed", rest)
         why = f"ALE: {word.lower()} ({rest[:120]})"
         if c.get("send"):
@@ -1834,11 +2154,18 @@ class Manager:
                 "lqa_select": bool(name and self.lqa_max_age()),
                 "lqa_max_age_s": self.lqa_max_age(),
                 "lqa": self.lqa_view(),
+                "next_channel": bool(name and self.has_2g() and scan_set is not None),
+                "rounds": self.rounds_view(),
                 "last": list(self.last), "follow_on": self.follow_on_choices() if name else [],
                 "call_handoffs": [{"from": peer, "to": got[0], "controller_utc": got[3]}
                                   for calls in self.calls.values() or (self.called,)
                                   for peer, got in calls.items() if len(got) == 4 and got[2] is not None],
                 "answer_keys": self.answer_keys, "rx_level": list(self.levels), "key_leads": list(self.leads)}
+
+    def rounds_view(self):
+        """The rounds, newest first: which channel is in work, each channel's result, and how the round ended."""
+        self.round_watch(-math.inf)
+        return [dict(d["view"], channels=[dict(e) for e in d["view"]["channels"]]) for d in self.rounds]
 
     def lqa_view(self):
         """The LQA memory (remember_lqa), read only, oldest first: per service, peer and channel label, its age and

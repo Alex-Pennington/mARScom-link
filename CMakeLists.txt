@@ -71,6 +71,12 @@ target_include_directories(ale_link_test PRIVATE src)
 target_compile_options(ale_link_test PRIVATE -Wall -Wextra)
 target_link_libraries(ale_link_test PRIVATE openale_rx)
 
+# Listen before transmit: the channel detector and the operator's override, made signals (tests/ale_busy_test.cpp).
+add_executable(ale_busy_test tests/ale_busy_test.cpp)
+target_include_directories(ale_busy_test PRIVATE src)
+target_compile_options(ale_busy_test PRIVATE -Wall -Wextra)
+target_link_libraries(ale_busy_test PRIVATE openale_rx)
+
 # MIL-STD-188-110B Appendix C / STANAG 4539 modem (3200-12800 bit/s), with a whole-buffer
 # receiver. Vendored as a git subtree from feat/m110b-appc, with notes under third_party/m110b-appc.
 # gale-rx runs appc_rx on recordings and live-110a streams the same audio into it.
@@ -93,7 +99,9 @@ if(BUILD_TESTING)
   add_test(NAME ale_aqc_audio COMMAND ale_aqc_audio_test)
   add_test(NAME ale_aqc_handshake COMMAND ale_link_test --aqc)
   add_test(NAME ale_lqa_poll COMMAND ale_link_test --lqa-poll)
+  add_test(NAME ale_round_visit COMMAND ale_link_test --visit)
   add_test(NAME ale_collective COMMAND ale_link_test --collective)
+  add_test(NAME ale_busy COMMAND ale_busy_test)
   add_executable(ale_goertzel_test tests/ale_goertzel_test.cpp)
   target_link_libraries(ale_goertzel_test PRIVATE openale_rx)
   add_test(NAME ale_goertzel COMMAND ale_goertzel_test)

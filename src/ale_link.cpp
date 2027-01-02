@@ -22,10 +22,41 @@
 //   LINK ADDR [SCAN MS] [AMD TEXT]  ask for a link to ADDR; SCAN: ADDR may be scanning, so the call
 //                         opens with a scanning call MS long (Tsc, MIL-STD-188-141B A.5.5.3.1; at most
 //                         Ts max, 50 s) and waits Twr + Tt for the response; AMD: a message in the call
+//   LINK ADDR [SCAN MS] VISIT MS [AMD TEXT]  one channel of a round over several: one call, after a full
+//                         listen on this channel; FAILED "channel busy" when it is not clear in MS
+//   LINK-OVERRIDE ADDR [SCAN MS] [VISIT MS] [AMD TEXT]  an operator's order for ONE call: no listen before transmit
+//                         (MIL-STD-188-141B A.5.4.7.3, emergency use). The call and its retry only. For a
+//                         person's order, never automatic. Every other gate stays (the frame is keyed as any
+//                         other). It ends with that call, and when this client goes. STATUS shows
+//                         override=operator:ADDR while it stands. Under a HOLD it waits, with no time limit.
+//                         With VISIT MS it is the first channel of a round: one call, no retry. The round's
+//                         later channels are plain LINK VISIT and listen.
+//   DIAL-CHANGED [KEY]    the radio's dial or mode changed; KEY names the new channel, and its noise floor is
+//                         kept under that name
 //   RELEASE ADDR          end the link to ADDR (a TWAS frame)
+//                         Of a call not yet linked: nothing more of it is sent, and a frame on the air plays
+//                         to its end; FAILED ADDR released before linking. Two limits. (1) Released while the
+//                         acknowledgment is on the air, a TWAS follows it; a station controller that ends its
+//                         claim at FAILED refuses that frame, and the far station's link then ends by its Twa.
+//                         (2) Until the released call's response can no longer start, a call from ADDR reads
+//                         as that response and is dropped: a true new call in that window is lost once.
 //   ACTIVITY ADDR [MS]    traffic with ADDR: restart Twa, optionally with a longer preset
 //   SPECTRUM ON|OFF       subscribe to this channel’s audio spectrum on this connection
-//   STATUS                answered by one STATUS line
+//   STATUS                answered by one line:
+//                         STATUS state links=L chan=C [over=DB | why=W] [override=operator:ADDR]
+//                           [held | hold-asked wait=X]
+//                         C: busy or clear, with the newest 100 ms block's level over the noise floor, dB
+//                         (over= absent for a frame arriving with no level to give), or unknown, and why: tx
+//                         (the station transmits: a frame of ours, LOCAL-TX, a hold, and 250 ms after), off
+//                         (--busy-db 0), no-audio (the receive feed has stopped or is muted), no-floor (under
+//                         1 s of blocks learned, or the channel has just changed). Only clear means clear.
+//                         The display says more than the decision: with no-audio a call or a HOLD is decided as
+//                         before this detector (a call waits only by "no receive sound"; a HOLD is granted), so
+//                         that the detector's repair adds no new way to refuse a call.
+//                         So where the receive audio is digital zeros between bursts, a HOLD is granted in the
+//                         silence, as before, and waits during a burst. A HOLD is asked only by a message that
+//                         rides an ALE link and by the 5066 node; a plain message with no link asks none, and
+//                         this detector has no part in it.
 //   HOLD                  the station's modem wants the radio: answered HELD once nothing of
 //                         ours is on the air, no handshake of ours is under way and the
 //                         channel is clear (no level over the floor, no frame arriving); until
@@ -320,11 +351,13 @@ int main(int argc, char** argv) {
         ctl.on_word(w, w.t_end);
     }, cfg.aqc_enabled);
     al::Level level(busy_db);
+    ctl.expect_sound();
     ctl.diagnostic = [&](const std::string& line, bool include_level) {
         if (include_level) logf("%s %s", line.c_str(), level.readings().c_str());
         else logf("%s", line.c_str());
     };
     double hold_start = 0;
+    int override_client = -1;  // whose operator's order stands
 
     logf("self %s, control %s, audio %u Hz, peak %.0f; Twr %.1f ms, Twt %.0f ms, Twa %.0f ms, %u tries, LQA %s, "
          "word phase %s, busy at %.1f dB over the floor",
@@ -428,6 +461,16 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case al::Event::FAILED:
+                    // Say what holds the channel: a steady signal or a local whistle would else read as traffic for
+                    // ever with no word of why. The text still starts "channel busy".
+                    if (e.text == "channel busy") {
+                        const double at = mono_ms();
+                        const auto heard = level.state(at, false, false);
+                        if (const auto what = level.signal_text(at); !what.empty()) e.text += ": " + what;
+                        else if (heard.heard == al::Level::Channel::unknown && std::strcmp(heard.why, "tx") != 0)
+                            e.text += std::string(": not heard (") + heard.why + ")";
+                    }
+                    [[fallthrough]];
                 case al::Event::UNLINKED:
                 case al::Event::SILENT:
                 case al::Event::AMD:
@@ -507,17 +550,25 @@ int main(int argc, char** argv) {
             std::string links;
             for (auto& [p, l] : ctl.links()) links += (links.empty() ? "" : ",") + p + (l.caller ? "(caller)" : "(called)");
             c.out += "STATUS " + std::string(al::Controller::hs_name(ctl.state())) + " links=" +
-                     (links.empty() ? "-" : links) + (ctl.held() ? " held" : ctl.hold_asked() ? " hold-asked" : "") +
+                     (links.empty() ? "-" : links) + " " + level.report(now,
+                         ctl.transmitting() || ctl.held() || std::any_of(clients.begin(), clients.end(),
+                             [](const auto& item) { return item.second.local_tx; }),
+                         ctl.receiving(), ctl.listen_from(),
+                         ctl.hold_asked() && !level.observed_since(hold_start)) +
+                     (ctl.override_peer().empty() ? "" : " override=operator:" + ctl.override_peer()) +
+                     (ctl.held() ? " held" : ctl.hold_asked() ? " hold-asked" : "") +
                      (ctl.hold_asked() ? std::string(" wait=") +
                          (ctl.transmitting() ? "tx" : !level.observed_since(hold_start) ? "audio" :
-                          level.busy(now) ? "busy" : "frame-or-handshake") : "") + "\n";
+                          level.occupied(now) ? "busy" : "frame-or-handshake") : "") + "\n";
             return;
         }
         if (verb == "DIAL-CHANGED") {
-            ctl.dial_changed();
+            level.retune(addr, now, al::FEED_STALL_MS);
+            ctl.dial_changed(now);
             return;
         }
         if (verb == "LOCAL-TX" && (addr == "ON" || addr == "OFF")) {
+            if (c.local_tx && addr == "OFF") ctl.own_key_over(now);
             c.local_tx = addr == "ON";
             return;
         }
@@ -580,7 +631,8 @@ int main(int argc, char** argv) {
             c.out += "ERROR bad address '" + addr + "'\n";
             return;
         }
-        if (verb == "LINK" || verb == "POLL") {
+        const bool ordered = verb == "LINK-OVERRIDE";
+        if (verb == "LINK" || verb == "POLL" || ordered) {
             std::string rest, amd;
             double scan_ms = 0;
             is >> rest;
@@ -592,6 +644,21 @@ int main(int argc, char** argv) {
                 scan_ms = std::strtod(ms.c_str(), &end);
                 if (ms.empty() || *end || !std::isfinite(scan_ms) || scan_ms < 0 || scan_ms > al::TS_MAX) {
                     c.out += "ERROR SCAN is 0 to 50000 ms (Ts max)\n";
+                    return;
+                }
+                rest.clear();
+                is >> rest;
+                for (auto& ch : rest) ch = char(std::toupper(ch));
+            }
+            double visit_ms = 0;
+            if ((verb == "LINK" || ordered) && !many && rest == "VISIT") {
+                std::string ms;
+                is >> ms;
+                char* end = nullptr;
+                visit_ms = std::strtod(ms.c_str(), &end);
+                if (ms.empty() || *end || !std::isfinite(visit_ms) ||
+                    visit_ms < cfg.twt_ms + al::VISIT_MARGIN_MS || visit_ms > 60000) {
+                    c.out += "ERROR VISIT is Twt plus 500 to 60000 ms\n";
                     return;
                 }
                 rest.clear();
@@ -625,6 +692,17 @@ int main(int argc, char** argv) {
                 c.out += "ERROR LINK expects SCAN, AMD or AQC\n";
                 return;
             }
+            if (ordered) {
+                if (resource) {
+                    c.out += "ERROR LINK-OVERRIDE expects SCAN or AMD\n";
+                    return;
+                }
+                logf("operator's order: LINK-OVERRIDE %s: this one call goes without listen before transmit; channel %s",
+                     addr.c_str(), level.report(now, ctl.transmitting(), ctl.receiving(), ctl.listen_from()).c_str());
+                override_client = c.fd;
+                ctl.link_override(addr, now, amd, scan_ms, visit_ms);
+                return;
+            }
             if (many) {
                 if (resource || !ctl.link_many(addr, now, scan_ms, amd, return_scan))
                     c.out += "ERROR invalid collective call\n";
@@ -632,7 +710,7 @@ int main(int argc, char** argv) {
             }
             logf("command %s %s%s%s", verb.c_str(), addr.c_str(), scan_ms > 0 ? " (scanning call)" : "", amd.empty() ? "" : " (with AMD)");
             ctl.link(addr, now, amd, scan_ms, resource.has_value(), resource.value_or(al::aqc::undeclared_resource),
-                     verb == "POLL");
+                     verb == "POLL", visit_ms);
         } else if (verb == "CHANNEL") {
             std::string receive, transmit, rx_mode, tx_mode, extra;
             al::aqc::MeetMe channel{};
@@ -712,6 +790,7 @@ int main(int argc, char** argv) {
             in16.resize(ns);
             for (size_t i = 0; i < ns; ++i) in16[i] = int16_t(inbuf[2 * i] | inbuf[2 * i + 1] << 8);
             inbuf.erase(inbuf.begin(), inbuf.begin() + long(2 * ns));
+            if (std::any_of(in16.begin(), in16.end(), [](int16_t v) { return v != 0; })) ctl.sound(now);
             d8.clear();
             dec.process(in16.data(), ns, d8);
             // The last sample arrived now; earlier ones earlier, at the audio rate.
@@ -725,7 +804,8 @@ int main(int argc, char** argv) {
             // and they are still the frame's (docs/ale-link.md, "The protocol as built", "A frame's end").
             if (!d8.empty()) ctl.heard(now);
         }
-        ctl.set_busy(level.busy(now) || (ctl.hold_asked() && !level.observed_since(hold_start)), now);
+        const bool unheard = ctl.hold_asked() && !level.observed_since(hold_start);
+        ctl.set_busy(level.occupied(now) || unheard, now, level.busy(now) || unheard, unheard || !level.settling(now));
 
         // Control clients.
         if (pf[2].revents & POLLIN) {
@@ -857,6 +937,11 @@ int main(int argc, char** argv) {
                 unsubscribe(it->first);
                 close(it->first);
                 logf("control client gone");
+                if (it->first == override_client) {
+                    if (!ctl.override_peer().empty()) logf("operator's order withdrawn: its client is gone");
+                    ctl.withdraw_override();
+                    override_client = -1;
+                }
                 if (holders.erase(it->first) && holders.empty()) {
                     logf("hold ended: its client is gone");
                     ctl.unhold(mono_ms());

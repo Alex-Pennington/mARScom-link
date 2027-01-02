@@ -24,6 +24,9 @@ import time
 # R_Listen state (Table C-XXXI in the standard's own copy) sends COMMENCE with the traffic channel when it reads vacant and
 # CONTINUE with NO_TRAF_CHAN (Table C-XXIV reason 2) when it reads occupied, and that reply returns to scanning: no link.
 CALL_LISTEN_S = 2.0
+# Receive audio arrives late: ale-link's FEED_STALL_MS (src/ale_link.h), its longest hold of a working feed. Blocks
+# that start within it after a dial change may be the old channel's.
+FEED_STALL_S = 1.0
 TRAFFIC_LISTEN_S = 0.8
 # The traffic listen's report covers the 40 ms blocks from the call's end to this after it: the listen and the reply's
 # keying, short of its audio at REPLY_S.
@@ -93,6 +96,7 @@ class Endpoint:
         self.timed_since = None  # start of the blocks timed without a break
         self.local_tx = False
         self.learn_after = 0.0
+        self.dial_at = 0.0  # blocks that start before this may be another channel's
         self.call_busy = args.busy_dbfs
         self.call_quiet = None
         self.noise = collections.deque(maxlen=round(1 / BW0_READ_BLOCK_S))
@@ -182,6 +186,14 @@ class Endpoint:
             if active != self.local_tx:
                 self.local_tx = active
                 self.tx_changed()
+        elif verb == "DIAL-CHANGED":
+            # App C C.5.2.4.5.1: the listen before a call is on the calling channel. The quiet starts again. The
+            # threshold never goes down here: nothing learns during a call, which follows the tune at once.
+            self.dial_at = time.time() + FEED_STALL_S
+            self.learn_after = max(self.learn_after, self.dial_at)
+            self.call_busy = max(self.call_busy, self.args.busy_dbfs)
+            self.call_quiet = None
+            self.noise.clear()
         elif verb == "STATUS":
             link = self.linked
             peers = f"{link['peer']}({link['role']})" if link and link["reported"] else "-"
@@ -260,7 +272,8 @@ class Endpoint:
             # Caller only: follow ale-link's one-second median down and rise at most 0.5 dB/s
             # (src/ale_link.h:368-380). Freeze at LINK so a busy listen cannot raise its own threshold.
             level = record["level_dbfs"]
-            if end is None or self.local_tx or self.frame or self.hold or self.linked or level <= -120:  # stream_bw0 silence
+            if (end is None or self.local_tx or self.frame or self.hold or self.linked or level <= -120  # stream_bw0 silence
+                    or end - record["samples"] / self.args.rate < self.dial_at):
                 self.noise.clear()
                 self.call_quiet = None
             else:

@@ -128,8 +128,8 @@ class FakeRunner:
         self.claims = []
 
 
-def req_of(updu, dest_sap=13):
-    return {"priority": 0, "dest_sap": dest_sap, "dest_addr": 0, "ttl": 0, "updu": updu,
+def req_of(updu, dest_sap=13, to="BB2BBB"):
+    return {"arq_peer": to, "priority": 0, "dest_sap": dest_sap, "dest_addr": 0, "ttl": 0, "updu": updu,
             "sha256": hashlib.sha256(updu).hexdigest(), "tx_mode": sis.TX_ARQ}
 
 
@@ -228,6 +228,39 @@ class Gate(unittest.TestCase):
                 entry = ale_ctl.Manager.linked_view(self.r.ale)[0]
                 self.assertEqual(entry["addresses"], expected)
                 self.assertEqual(entry["to"], expected[0])
+
+    def test_a_request_goes_only_for_the_linked_station_and_only_with_its_recipient(self):
+        """mARScom-web #11: the node sends to the linked station alone, so the caller must name the recipient."""
+        m, sent = self.m, []
+        m.proc_key = (SVC, A_ADDR, (("BB2BBB", B_ADDR), ("DD4DDD", C_ADDR)))
+        m.ready = lambda: True
+        m.sis[13] = {"conn": types.SimpleNamespace(send=sent.append)}
+        for role in ("caller", "called"):
+            self.r.link_up("BB2BBB", role)
+            for mode in (sis.TX_ARQ, sis.TX_NON_ARQ):  # non-ARQ: the controller's promoted request
+                for to, why in ((None, "came with no recipient"), ("", "came with no recipient"),
+                                ("DD4DDD", "is for DD4DDD"), ("ALL", "is for ALL"),
+                                ("CC3CCC", "does not know CC3CCC as an address of BB2BBB")):
+                    with self.subTest(role=role, mode=mode, to=to):
+                        req = dict(req_of(b"for another station"), tx_mode=mode)
+                        req.pop("arq_peer", None)
+                        sent.clear()
+                        m.pending.clear()
+                        if to is not None:
+                            req["arq_peer"] = to
+                        out = m.submit(1, SVC, "operator", req)
+                        self.assertEqual(sent, [], "given to the node, for the linked station's address")
+                        self.assertEqual(out[0], sis.UD_REJ_NODE_NOT_RESPONDING)
+                        self.assertIn("the link to BB2BBB is up", out[1])
+                        self.assertIn(why, out[1])
+                        self.assertIn("End that link, then send the message again", out[1])
+                        self.assertFalse(m.pending)
+                with self.subTest(role=role, mode=mode, to="the linked station"):
+                    sent.clear()
+                    m.pending.clear()
+                    self.assertIsNone(m.submit(1, SVC, "operator",
+                                               dict(req_of(b"receipt"), tx_mode=mode, arq_peer="bb2bbb")))
+                    self.assertEqual(sis.decode(sent.pop()[5:])["dest_addr"], B_ADDR)
 
     def test_second_self_address_labels_main_and_accepts_station_recipient(self):
         station, short = "TEST123", "AA1"
@@ -592,7 +625,7 @@ class Pair(unittest.TestCase):
         self.assertTrue(self.mb.view_linked(entry), "the caller's link is made at B")
         n = len(self.mb.tx)
         rec = os.urandom(300)
-        self.assertIsNone(self.mb.submit("cid-b", SVC, "operator", req_of(rec)))
+        self.assertIsNone(self.mb.submit("cid-b", SVC, "operator", req_of(rec, to="AA1AAA")))
         self.pump(lambda: self.b.sis.answers, 60, "B's receipt answered")
         self.assertIsNone(self.b.sis.answers[-1][2], self.b.sis.answers[-1])
         self.assertEqual([p["updu"] for _, p in self.a.indications], [rec])
@@ -1353,8 +1386,8 @@ class RejectReason(unittest.TestCase):
         conn = types.SimpleNamespace(send=lambda data: True)
         self.m.sis = {sap: {"conn": conn, "bound": True} for sap in (13, 14)}
 
-    def submit(self, updu):
-        self.assertIsNone(self.m.submit(1, SVC, "operator", req_of(updu)))
+    def submit(self, updu, to="BB2BBB"):
+        self.assertIsNone(self.m.submit(1, SVC, "operator", req_of(updu, to=to)))
 
     def key(self, dst, result=True, why=""):
         """One data transmission to dst: built, and keyed (result True) or refused."""
@@ -1403,9 +1436,61 @@ class RejectReason(unittest.TestCase):
 
     def test_the_ptt_owner_did_not_report_it_keyed(self):
         self.submit(b"first")
-        self.key(B_ADDR, False, "not keyed: gale-key did not answer (timed out)")
+        self.key(B_ADDR, False, "gale-key did not answer (timed out): the frame may have gone out")
         self.assertEqual(self.reject(b"first"),
                          "this station has no confirmed transmission: the transmit key did not report it keyed")
+
+    def test_each_reason_of_a_frame_that_may_have_gone_out(self):
+        """The words of mARScom-station gale_rx arq_key_done and tools/radio_head.py for a frame that went out in
+        part, or may have; a cancelled one has the link's end in front (RadioAir.done)."""
+        halted = " This radio sends nothing now. Check that the radio does not transmit."
+        for why in ("keyed, then cut short: cut: EMCON is on",
+                    "keyed, then cut short: player exited 1: no card",
+                    "keyed, then: PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit (the "
+                    "watchdog is trying); played",
+                    "gale-key did not answer (timed out): the frame may have gone out",
+                    "may have gone out (draws-send exit 11): not known, never sent again." + halted,
+                    "EMCON is on: not known, may have gone out." + halted,
+                    "cut on the air: EMCON is on. Part or all of the frame may have gone out.",
+                    "The Pi had no word; its watch stopped the frame: how much went out is not known." + halted,
+                    "Connection to the Pi lost: the watch stops the frame about 5 s after; amount unknown." + halted):
+            cause = ("PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit"
+                     if "PTT OFF" in why else "the transmit key did not report it keyed")
+            for result, said in (("refused", why), ("cancelled", f"{aq.LINK_ENDED_WHY}: {why}")):
+                with self.subTest(said=said):
+                    self.assertEqual(aq.reject_text([{"result": result, "why": said}], self.NODE_WHY),
+                                     f"this station has no confirmed transmission: {cause}")
+                    self.assertTrue(aq.reject_text([{"result": "sent", "why": ""}, {"result": "refused", "why": said}],
+                                                   self.NODE_WHY).startswith(
+                        f"{self.NODE_WHY}; this station also has no confirmation for 1 of its 2 transmissions: "))
+
+    def test_ptt_off_not_sent_tells_the_operator_to_switch_the_radio_off(self):
+        why = ("keyed, then: PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit (the watchdog is "
+               "trying); played")
+        warning = "PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit"
+        stuck = {"result": "refused", "why": why}
+        other = {"result": "refused", "why": "keyed, then cut short: cut: EMCON is on"}
+        sent = {"result": "sent", "why": ""}
+        cancelled = {"result": "cancelled", "why": f"{aq.LINK_ENDED_WHY}: {why}"}
+        for entries, said in (
+                ([stuck], f"this station has no confirmed transmission: {warning}"),
+                ([other, other, stuck], f"this station has no confirmed transmission: {warning}"),
+                ([sent, stuck], f"{self.NODE_WHY}; this station also has no confirmation for 1 of its 2 "
+                                f"transmissions: {warning}"),
+                ([sent, cancelled], f"{self.NODE_WHY}; this station also has no confirmation for 1 of its 2 "
+                                    f"transmissions: {warning}")):
+            with self.subTest(said=said):
+                self.assertEqual(aq.reject_text(entries, self.NODE_WHY), said)
+
+    def test_a_refusal_before_the_key_is_not_one_that_may_have_gone_out(self):
+        for why in ("not keyed: busy: keyed", "not keyed: EMCON is on; not keyed",
+                    "not keyed: OSError: no table; not keyed", "not keyed: gale-key did not take the order (no socket)",
+                    "not keyed: draws-send refused its order or its settings (exit 2): nothing was keyed",
+                    "not keyed: EMCON is on: the frame was stopped before PTT on, and nothing was keyed",
+                    "not keyed: the watch of the connection did not start on the Pi: nothing was keyed"):
+            with self.subTest(why=why):
+                text = aq.reject_text([{"result": "refused", "why": why}], self.NODE_WHY)
+                self.assertTrue(text.startswith("this station did not transmit: "), text)
 
     def test_another_refusal_is_named_without_its_detail(self):
         self.r.refuse = "the radio is keyed under the claim"
@@ -1418,7 +1503,7 @@ class RejectReason(unittest.TestCase):
         self.fake.fail = "the transmitter does not answer on 127.0.0.1:1 (ConnectionRefusedError)"
         self.key(B_ADDR)
         self.r.link_up("CC3CCC", "caller")
-        self.submit(b"to C")
+        self.submit(b"to C", "CC3CCC")
         self.fake.fail = None
         self.key(C_ADDR)
         self.assertEqual(self.reject(b"to B"), self.OFF)
@@ -1547,9 +1632,14 @@ class RadioPair(unittest.TestCase):
             r.conf["waveform-mode"] = "600S"
             r.tables = {SVC: {"transmit": True}}
             r.send_channel = lambda svc: self.fail("operator send reached the plain burst path")
+            r.arq_recipient_refusal = gale_rx.Runner.arq_recipient_refusal.__get__(r)
+
+        def told(req, to):  # the core's metadata for a request: no mode, and its recipient
+            return dict(req, payload_metadata=(req["sha256"], "", time.monotonic() + 10, to, None, ""))
+
         self.b.conf["arq-test-drop"] = "data3"
         submit = gale_rx.Runner.sis_submit
-        self.assertIsNone(submit(self.a, "msg", SVC, "operator", req_of(b"x" * 800)))
+        self.assertIsNone(submit(self.a, "msg", SVC, "operator", told(req_of(b"x" * 800), "BB2BBB")))
         self.pump(lambda: self.a.sis.answers, 40, "message confirmed")
         self.assertIsNone(self.a.sis.answers[-1][2])
         self.assertEqual(self.a.sis.frames, [("msg", sis.unidata_confirm(13, 0, b"x" * 800))])
@@ -1569,7 +1659,8 @@ class RadioPair(unittest.TestCase):
         b.unit_ale_gate = lambda *args, **kw: None
         b.conf["draws-dry-run"] = "yes"
         b.lock, b.done = threading.Lock(), []
-        for name in ("arq_order", "unit_arq_gate", "answered_link", "arq_cancel_go", "arq_key_done"):
+        for name in ("arq_order", "unit_arq_gate", "answered_link", "arq_cancel_go", "arq_key_done", "unit_go",
+                     "unit_frame_end"):
             setattr(b, name, getattr(gale_rx.Runner, name).__get__(b))
         b.cat = object.__new__(gale_rx.radio_head.DrawsUnit)
         b.cat.hold_refusal = lambda: None
@@ -1582,7 +1673,7 @@ class RadioPair(unittest.TestCase):
 
         b.cat.send = send
         receipt = dict(req_of(b"receipt"), tx_mode=sis.TX_NON_ARQ)
-        self.assertIsNone(submit(b, "receipt", SVC, "operator", receipt))
+        self.assertIsNone(submit(b, "receipt", SVC, "operator", told(receipt, "AA1AAA")))
         self.assertFalse(b.sis.frames)
         self.assertIn("link-arq", [kw["why_code"] for event, kw in b.events if event == "sis-route"])
         self.pump(lambda: b.done, 10, "unit order")
@@ -1613,9 +1704,9 @@ class RadioPair(unittest.TestCase):
 
         # The same SIS choice on the caller's radio, including a node refusal.
         self.ma.breaking[next(iter(self.a.ale.links))] = {}
-        self.assertIsNotNone(submit(self.a, "again", SVC, "operator", dict(receipt)))
+        self.assertIsNotNone(submit(self.a, "again", SVC, "operator", told(receipt, "BB2BBB")))
         self.ma.breaking.clear()
-        self.assertIsNone(submit(self.a, "again", SVC, "operator", dict(receipt)))
+        self.assertIsNone(submit(self.a, "again", SVC, "operator", told(receipt, "BB2BBB")))
         self.assertEqual(self.ma.pending[-1]["req"]["tx_mode"], sis.TX_NON_ARQ)
 
     def test_1200s_late_setup_leaves_time_for_data3_resend(self):
@@ -1710,7 +1801,7 @@ class RadioPair(unittest.TestCase):
         self.assertTrue(self.ma.turnarounds, "turnarounds measured")
         rec = os.urandom(300)
         self.assertTrue(self.mb.view_linked({"to": "AA1AAA"}))
-        self.assertIsNone(self.mb.submit("cid-b", SVC, "operator", req_of(rec)))
+        self.assertIsNone(self.mb.submit("cid-b", SVC, "operator", req_of(rec, to="AA1AAA")))
         self.pump(lambda: self.b.sis.answers, 60, "B's receipt answered")
         self.assertIsNone(self.b.sis.answers[-1][2])
         self.assertEqual([p["updu"] for _, p in self.a.indications], [rec])

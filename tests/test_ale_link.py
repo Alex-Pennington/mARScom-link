@@ -459,7 +459,7 @@ class AleLinkTest(unittest.TestCase):
             for ctl in (a, b):
                 since = time.time()
                 ctl.send("STATUS")
-                self.assertEqual(ctl.wait(r"^STATUS ", 5, after=since)[1], "STATUS available links=-")
+                self.assertEqual(ctl.wait(r"^STATUS ", 5, after=since)[1].split(" chan=")[0], "STATUS available links=-")
         finally:
             pair.close()
 
@@ -685,7 +685,7 @@ class TxDirTest(unittest.TestCase):
     """--tx-dir (docs/ale-link.md, "Under the station controller"): each frame is a WAV in the
     directory, announced as TX N STATE PEER FILE MS and never written to stdout. TXFAIL fails the
     handshake at once with the controller's reason; TXDONE ends the frame; an answer naming
-    another frame is an error. One ale-link, no far station, its receive input open and silent."""
+    another frame is an error. One ale-link, no far station, its receive input a steady low noise."""
 
     @classmethod
     def setUpClass(cls):
@@ -705,8 +705,28 @@ class TxDirTest(unittest.TestCase):
                                   stdin=subprocess.PIPE, stdout=self.out, stderr=subprocess.PIPE)
         self.log = LineLog(self.p.stderr, os.path.join(self.d, "ale-link.log"))
         self.c = Control(port)
+        self.sound, self.closing = threading.Event(), threading.Event()
+        self.sound.set()
+        self.feeder = threading.Thread(target=self.feed, daemon=True)
+        self.feeder.start()
+
+    def feed(self):
+        """10 ms blocks at 48 kHz in real time: noise while self.sound is set, else digital zeros."""
+        rng = random.Random(1)
+        noise = [struct.pack("<480h", *(int(rng.gauss(0, 300)) for _ in range(480))) for _ in range(100)]
+        start, n = time.monotonic(), 0
+        while not self.closing.is_set():
+            try:
+                self.p.stdin.write(noise[n % 100] if self.sound.is_set() else bytes(960))
+                self.p.stdin.flush()
+            except (OSError, ValueError):
+                return
+            n += 1
+            time.sleep(max(0.0, start + n / 100 - time.monotonic()))
 
     def tearDown(self):
+        self.closing.set()
+        self.feeder.join(timeout=5)
         self.c.close()
         self.p.send_signal(signal.SIGTERM)
         try:
@@ -742,6 +762,19 @@ class TxDirTest(unittest.TestCase):
             self.assertAlmostEqual(fr["ms"], words * 392, delta=1)
             self.c.send(f"TXFAIL {fr['n']} test")
             self.assertIsNotNone(self.c.wait(r"^FAILED ", 3, start)[1])
+
+    def test_visit(self):
+        """LINK ... VISIT (one channel of a round): its limits are checked, and with no audio heard nothing keys."""
+        for bad in ("2499", "60001", "x", ""):
+            start = time.time()
+            self.c.send(f"LINK TSB VISIT {bad}")
+            self.assertIsNotNone(self.c.wait(r"^ERROR VISIT", 3, start)[1], bad)
+        start = time.time()
+        self.c.send("LINK TSB SCAN 784 VISIT 3000 AMD HELLO")
+        t, line = self.c.wait(r"^FAILED ", 6, start)
+        self.assertEqual(line, "FAILED TSB channel busy")
+        self.assertAlmostEqual(t - start, 3.0, delta=0.3)
+        self.assertIsNone(self.c.wait(r"^TX ", 0.1, start)[1])
 
     def test_frames_go_to_the_controller(self):
         import wave
@@ -782,6 +815,37 @@ class TxDirTest(unittest.TestCase):
         self.assertGreaterEqual(time.time() - t5, 4.4, "1.57 s and the 3 s wait")
         self.out.flush()
         self.assertEqual(os.path.getsize(self.out.name), 0, "nothing on stdout")
+
+    def test_another_key_starts_the_listening_again(self):
+        # A.5.4.7: a data send of this station (LOCAL-TX ON to OFF) leaves the channel unheard. Twt starts again
+        # from the OFF, after FEED_STALL_MS of audio that may still be that send's: 3 s.
+        time.sleep(2.5)  # Twt since the start is done
+        self.c.send("LOCAL-TX ON")
+        time.sleep(0.5)
+        self.c.send("LOCAL-TX OFF")
+        off = time.time()
+        self.c.send("LINK TSB")
+        t, fr = self.tx(off)
+        self.assertGreaterEqual(t - off, 2.9, "no call without listening")
+        # Our own frame's key: OFF before TXDONE. The second call keeps its time.
+        self.c.send("LOCAL-TX ON")
+        self.c.send("LOCAL-TX OFF")
+        done = time.time()
+        self.c.send(f"TXDONE {fr['n']}")
+        t2, _ = self.tx(done, timeout=12)
+        self.assertLess(t2 - done, 2.8, "the retry is not held for our own frame")
+
+    def test_no_call_without_receive_sound(self):
+        # A.5.4.7: digital zeros are not a quiet channel. The call waits for sound, then listens Twt.
+        self.sound.clear()
+        time.sleep(1.5)
+        self.c.send("LINK TSB")
+        t0 = time.time()
+        self.assertIsNone(self.c.wait(r"^TX \d+ ", 5, t0)[1], "no call with no receive sound")
+        self.sound.set()
+        back = time.time()
+        t, _ = self.tx(back)
+        self.assertGreaterEqual(t - back, 1.9, "Twt from the sound's return")
 
 
 class FeedStallTest(unittest.TestCase):
@@ -841,9 +905,18 @@ class FeedStallTest(unittest.TestCase):
         txdir = os.path.join(self.d, "out")
         os.makedirs(txdir)
         (port,) = free_ports(1)
-        self.start("a", ["--self", "TSA", "--control", f"127.0.0.1:{port}", "--tx-dir", txdir,
-                         "--retry-jitter-ms", "0"])
+        a, _ = self.start("a", ["--self", "TSA", "--control", f"127.0.0.1:{port}", "--tx-dir", txdir,
+                                "--retry-jitter-ms", "0"])
         c = Control(port)
+        heard = threading.Event()
+
+        def sound():  # no call goes out with no receive sound: 10 ms of low noise, in real time
+            rng = random.Random(1)
+            while not heard.wait(0.01):
+                a.stdin.write(struct.pack("<480h", *(int(rng.gauss(0, 30)) for _ in range(480))))
+                a.stdin.flush()
+        feeder = threading.Thread(target=sound, daemon=True)
+        feeder.start()
         try:
             c.send("LINK TSB")
             _, line = c.wait(r"^TX \d+ ", 8)
@@ -853,6 +926,8 @@ class FeedStallTest(unittest.TestCase):
                 pcm = w.readframes(w.getnframes())
             c.send(f"TXFAIL {line.split()[1]} test")
         finally:
+            heard.set()
+            feeder.join(timeout=5)
             c.close()
         self.assertAlmostEqual(len(pcm) / 2 / self.RATE, 4 * TRW, delta=0.002, msg="four words")
         return pcm
