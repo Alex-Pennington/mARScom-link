@@ -757,6 +757,17 @@ void test_release_handed_out() {
     }
 }
 
+// The controller says when a frame is arriving, and stops saying it once the frame has ended.
+void test_frame_arriving() {
+    std::printf("a frame arriving:\n");
+    Sim s(config("TSA"), config("TSB"), 10, 14);
+    s.run_until(3000);
+    CHECK(!s.b.ctl.receiving(), "nothing arriving on a quiet channel");
+    s.a.ctl.link("TSB", s.t);
+    CHECK(s.run_until(20000, [&] { return s.b.ctl.receiving(); }), "A's call is arriving at B");
+    CHECK(s.run_until(40000, [&] { return s.a.ctl.linked("TSB") && !s.b.ctl.receiving(); }), "the frame ends");
+}
+
 // The floor after our own key (listen before transmit, A.5.4.7; docs/ale-link.md, "Listen before
 // transmit and the floor"). The receive audio's shape is the one Gangleri's FT-897D gave on
 // choice 6, 2026-12-01 (levels in dB of block power): the channel's noise at 45.5, our key's
@@ -1990,6 +2001,7 @@ int main(int argc, char** argv) {
     test_busy();
     test_release_listening();
     test_release_handed_out();
+    test_frame_arriving();
     test_dial_change();
     test_own_key();
     test_no_receive_sound();

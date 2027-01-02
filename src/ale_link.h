@@ -685,10 +685,11 @@ public:
         const auto s = state(now, false, false);
         return s.heard == Channel::unknown && std::strcmp(s.why, "tx") != 0;
     }
-    // "chan=clear|busy over=DB", or "chan=" and the reason it is not known.
+    // "chan=busy|clear over=DB" (no over= for a frame arriving with no level to give), or
+    // "chan=unknown why=tx|off|no-audio|no-floor". Only clear means clear.
     std::string report(double now, bool transmitting, bool receiving) const {
         const auto s = state(now, transmitting, receiving);
-        if (s.heard == Channel::unknown) return std::string("chan=") + s.why;
+        if (s.heard == Channel::unknown) return std::string("chan=unknown why=") + s.why;
         const char* word = s.heard == Channel::busy ? "busy" : "clear";
         if (!s.level_known) return std::string("chan=") + word;
         char b[48];

@@ -47,6 +47,12 @@ auto withdraw(C& c, int) -> decltype(c.withdraw_override(), void()) { c.withdraw
 template <class C>
 void withdraw(C&, long) {}
 
+// STATUS's channel words (none on the detector of before).
+template <class L>
+auto words(const L& l, double t, bool tx, bool rx, int) -> decltype(l.report(t, tx, rx)) { return l.report(t, tx, rx); }
+template <class L>
+std::string words(const L&, double, bool, bool, long) { return ""; }
+
 enum class Kind { none, carrier, fsk, ale, psk110, psk1200, voice };
 const char* name(Kind k) {
     static const char* n[] = {"noise", "carrier", "FSK", "ALE", "2400 Bd PSK", "1200 Bd PSK", "voice-like"};
@@ -270,6 +276,66 @@ void unknown_is_not_clear() {
     CHECK(occupied(air.level, air.t + 2000, 0), "the feed has stopped");
 }
 
+// STATUS's channel word: clear only when the receiver knows.
+void channel_words() {
+    std::printf("the channel's words:\n");
+    Air air(16);
+    al::Level& level = air.level;
+    const auto is = [&](const std::string& want, bool tx = false, bool rx = false) {
+        const std::string got = words(level, air.t, tx, rx, 0);
+        const bool exact = want.rfind("chan=unknown", 0) == 0;
+        CHECK(exact ? got == want : got.substr(0, got.find(' ')) == want, "want %s at %.0f ms, got \"%s\"",
+              want.c_str(), air.t, got.c_str());
+        return got;
+    };
+    const auto feed = [&](double ms, double gain) { air.run(ms, nullptr, 0, gain, [] {}); };
+    const auto over = [](const std::string& line) {
+        const auto at = line.find(" over=");
+        return at == std::string::npos ? -999.0 : std::atof(line.c_str() + at + 6);
+    };
+    is("chan=unknown why=no-audio");  // nothing heard
+    CHECK(words(level, 0, false, true, 0) == "chan=busy", "a frame arriving is busy without a level");
+    feed(100, 1);
+    is("chan=unknown why=no-floor");  // the first block only seeds the floor
+    feed(700, 1);
+    is("chan=unknown why=no-floor");  // under 1 s of blocks
+    CHECK(words(level, air.t, false, true, 0) == "chan=busy", "a frame arriving with no floor: busy, no level");
+    feed(800, 1);
+    CHECK(std::fabs(over(is("chan=clear"))) < 4, "quiet");
+    CHECK(over(is("chan=busy", false, true)) != -999.0, "a frame under the threshold is busy, with its level");
+    feed(200, 10);
+    CHECK(over(is("chan=busy")) > 4 && level.busy(air.t), "loud, with its level");
+    // The feed stops, straight after a loud block, and again after a quiet one: never clear from 300 ms on.
+    for (double gap = 0; gap < 2000; gap += 10, air.t += 10)
+        CHECK(words(level, air.t, false, false, 0).rfind("chan=clear", 0) != 0, "clear %.0f ms into a stall", gap);
+    is("chan=unknown why=no-audio");
+    feed(200, 1);
+    is("chan=clear");
+    for (double gap = 0; gap < 2000; gap += 10, air.t += 10)
+        CHECK(gap < 300 || words(level, air.t, false, false, 0).rfind("chan=clear", 0) != 0,
+              "clear %.0f ms after a quiet feed stopped", gap);
+    feed(200, 1);
+    feed(600, 0);  // digital zeros: a muted receiver
+    is("chan=unknown why=no-audio");
+    CHECK(words(level, air.t, false, true, 0) == "chan=busy", "a frame arriving on a muted feed: busy");
+    feed(500, 1);
+    is("chan=unknown why=tx", true);   // a frame of ours, or a hold
+    is("chan=unknown why=tx", true, true);
+    level.local_tx(true, air.t);       // another transmitter: the detector hears nothing
+    feed(1000, 1);
+    is("chan=unknown why=tx");
+    level.local_tx(false, air.t);
+    is("chan=unknown why=tx");         // the receiver recovers
+    feed(600, 1);
+    is("chan=clear");
+    level.local_tx(false, air.t, true);  // a frame of ours on the air, no LOCAL-TX
+    level.local_tx(false, air.t + 10);
+    feed(100, 1);
+    is("chan=unknown why=tx");         // 250 ms of recovery, blocks heard or not
+    al::Level off(0);
+    CHECK(words(off, 0, false, false, 0) == "chan=unknown why=off", "detector off");
+}
+
 // A controller whose detector hears `snr` of a 2400 Bd PSK (none below -100), and no far station.
 struct Call {
     al::Controller ctl;
@@ -391,6 +457,7 @@ int main(int argc, char** argv) {
     at_the_start();
     noise_and_end();
     unknown_is_not_clear();
+    channel_words();
     override_one_call();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);

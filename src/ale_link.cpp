@@ -40,7 +40,14 @@
 //                         as that response and is dropped: a true new call in that window is lost once.
 //   ACTIVITY ADDR [MS]    traffic with ADDR: restart Twa, optionally with a longer preset
 //   SPECTRUM ON|OFF       subscribe to this channel’s audio spectrum on this connection
-//   STATUS                answered by one STATUS line
+//   STATUS                answered by one line:
+//                         STATUS state links=L chan=C [over=DB | why=W] [override=operator:ADDR]
+//                           [held | hold-asked wait=X]
+//                         C: busy or clear, with the newest 100 ms block's level over the noise floor, dB
+//                         (over= absent for a frame arriving with no level to give), or unknown, and why: tx
+//                         (the station transmits: a frame of ours, LOCAL-TX, a hold, and 250 ms after), off
+//                         (--busy-db 0), no-audio (the receive feed has stopped or is muted), no-floor (under
+//                         1 s of blocks learned, or the channel has just changed). Only clear means clear.
 //   HOLD                  the station's modem wants the radio: answered HELD once nothing of
 //                         ours is on the air, no handshake of ours is under way and the
 //                         channel is clear (no level over the floor, no frame arriving); until
