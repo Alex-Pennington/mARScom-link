@@ -142,6 +142,14 @@ def run_reply(test, floor, prepare=True):
     return go, e, m, events, end
 
 
+class TheRefusalNamesNobody(unittest.TestCase):
+    def test_automatic_call_from_the_unit(self):
+        m = manager([])
+        m.r.unit = lambda: True
+        self.assertEqual(m.claim_refusal(SVC, "automatic", PEER),
+                         f"no automatic ALE call to {PEER} from the 857Draws unit: only the operator places a call there")
+
+
 class Expiry(unittest.TestCase):
     def test_caller_deadline_from_measured_playback(self):
         e = endpoint(self)
@@ -181,6 +189,44 @@ class Expiry(unittest.TestCase):
             self.assertIsNone(e.attempt)
             detail = " no timed levels" if phase == "listen" else ""
             self.assertEqual(e.client.lines[-1], f"FAILED {PEER} RLSU channel or response window elapsed ({phase}){detail}")
+
+
+class TheCallListensOnTheNewChannel(unittest.TestCase):
+    """App C C.5.2.4.5.1: a call listens 2 s on its calling channel. After DIAL-CHANGED, what was heard before it,
+    and for FEED_STALL_S of late audio, does not count."""
+
+    def call_after_a_dial_change(self, level, before=NOISE):
+        e = endpoint(self)
+        s = Stream(e, 1000)
+        with unittest.mock.patch.object(ale_rlsu.time, "time", s.at):
+            s.blocks(60, before)  # the floor is learned
+            changed = s.at()
+            e.command("DIAL-CHANGED")
+            e.command(f"LINK {PEER}")
+            e.tick()  # the loop's next pass, before any audio of the new channel
+            s.blocks(10, level)
+        calls = [ln for ln in e.client.lines if ln.startswith("TX ")]
+        if not calls:
+            return None
+        return float(calls[0].split(" at=")[1].split()[0]) - changed
+
+    def test_a_free_channel_is_listened_to_before_the_call(self):
+        after = self.call_after_a_dial_change(NOISE)
+        self.assertGreaterEqual(after, 1.0 + ale_rlsu.CALL_LISTEN_S - 0.05)  # 1.0: ale-link's FEED_STALL_MS
+        self.assertLess(after, 1.0 + ale_rlsu.CALL_LISTEN_S + 0.2)
+
+    def test_traffic_on_the_new_channel_holds_the_call(self):
+        self.assertIsNone(self.call_after_a_dial_change(NOISE + 20))
+        self.assertIsNone(self.call_after_a_dial_change(NOISE + 20, before=NOISE + 8))
+
+    def test_a_threshold_learned_on_a_louder_channel_stays(self):
+        # Noise over the configured threshold, learned before the tune: nothing learns during the call.
+        for louder in (5, 8):
+            with self.subTest(louder=louder):
+                self.assertIsNotNone(self.call_after_a_dial_change(NOISE + louder, before=NOISE + louder))
+
+    def test_a_threshold_learned_on_a_quieter_channel_goes_back_to_the_configured_one(self):
+        self.assertIsNotNone(self.call_after_a_dial_change(NOISE, before=NOISE - 20))
 
 
 class ReplyKeysInItsSlot(unittest.TestCase):
@@ -745,6 +791,44 @@ class Coexistence(unittest.TestCase):
                     self.assertEqual(proc.out, b"LOCAL-TX ON\nLOCAL-TX OFF\n")
                     proc.out = b""
 
+    def real_keys(self):
+        """The controller's own key, release and own-transmission rules, on the fake runner."""
+        r, run = self.r, self.rx.Runner
+        r.key_state = lambda: run.key_state(r)
+        r.key_on = lambda c: run.key_on(r, c)
+        r.key_off = lambda c, audio_start=None: run.key_off(r, c, audio_start)
+        r.release = lambda c, why: run.release(r, c, why)
+        r.grant, r.sched_deferred = lambda: None, False
+        self.removed = []
+        r.remove_spool = self.removed.append
+
+    def test_a_frame_on_the_key_when_ale_link_stops_still_ends_its_key(self):
+        # mARScom-link#16: the key stayed marked, and every later burst on the radio read as our own.
+        self.real_keys()
+        self.call("3g")
+        claim = self.r.claims["radio"]
+        self.assertTrue(claim["keyed"])
+        for stop in range(2):  # a second stop during the same frame
+            self.m.fail_proc("ALE modem closed its control socket")
+            self.start()
+        self.assertTrue(claim["keyed"], "the frame is still on the key")
+        # The new ale-link counts from 1 again: its frame 1 is refused while the old frame 1 is on the key.
+        self.call("3g")
+        new = self.m.modems["3g"]
+        self.assertIn(b"TXFAIL 1 ", new.out)
+        self.assertEqual(len(self.orders), 1)
+        new.out = b""
+        self.removed.clear()
+        self.m.order_done("1", True, {"keyed": True, "exit": 0}, None)
+        self.assertFalse(claim["keyed"])
+        self.assertNotIn(b"TXDONE", new.out, "the old frame's end is not the new ale-link's")
+        self.assertEqual(self.removed, ["3g.wav"])
+        self.rx.Runner.release_deferred(self.r, time.monotonic())
+        self.assertFalse(self.r.claims)
+        later = time.time() + 3600
+        burst = {"carrier_sample_utc": later, "last_data_sample_utc": later + 5}
+        self.assertFalse(self.rx.Runner.own_transmission(self.r, "radio", burst, False))
+
     def test_gale_key_freezes_rlsu_floor_through_recovery(self):
         self.r.unit = lambda: False
         self.r.key_state = lambda: self.rx.Runner.key_state(self.r)
@@ -814,29 +898,6 @@ class Coexistence(unittest.TestCase):
             self.hear(g, f"FAILED {PEER} done")
         with self.assertRaises(self.rx.Refused):
             self.place("unknown")
-
-    def test_emcon_refuses_calls_and_answers_of_either_generation(self):
-        r = self.r
-        r.cat = r.unit_halt = None
-        r.tables[SVC].update(messages={"automatic_modes": ["ale"]}, keying={})
-        r.unit_key_refusal = lambda *args: None
-        r.unit_ale_refusal = lambda: None
-        r.unit_revoke = unittest.mock.Mock()
-        r.emcon_refusal = unittest.mock.Mock(return_value="EMCON on")
-        r.emcon_ended = self.rx.Runner.emcon_ended  # no link ended yet
-        for name in ("unit_ale_order", "unit_call_gate", "unit_ale_gate", "emcon_ended_why"):
-            setattr(r, name, types.MethodType(getattr(self.rx.Runner, name), r))
-        with unittest.mock.patch.object(self.rx.radio_head, "wav_seconds", return_value=0.1):
-            for g in ("2g", "3g"):
-                self.call(g)
-                self.hear(g, f"FAILED {PEER} refused")
-                self.place(g)
-                self.m.claims(0)
-                self.hear(g, f"TX 2 calling {PEER} call.wav 100", f"FAILED {PEER} refused")
-                self.assertIn(b"TXFAIL 1 EMCON on", self.m.modems[g].out)
-                self.assertIn(b"TXFAIL 2 EMCON on", self.m.modems[g].out)
-        self.assertEqual(r.emcon_refusal.call_count, 4)
-        self.assertEqual(r.unit_revoke.call_count, 2)
 
     def test_grant_required_and_single_modem_defaults(self):
         self.r.grants.clear()

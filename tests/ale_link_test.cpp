@@ -1028,7 +1028,7 @@ static void test_deferral_logs(al::Controller queued, double now) {
     queued.diagnostic = [&](const std::string& line, bool readings) {
         lines.push_back(readings ? line + " " + level.readings() : line);
     };
-    queued.dial_changed();
+    queued.dial_changed(0);
     CHECK(lines.size() == 1 && lines.front() == "dial changed level=20.0 floor=20.0 over=0.0 busy_db=4.0",
           "dial change records the detector snapshot");
     lines.clear();
@@ -1170,6 +1170,310 @@ static void test_aqc_resource() {
     CHECK(!unrelated.a.ctl.linked("UNITB") && !unrelated.b.ctl.linked("UNITA") &&
           unrelated.a.tx_spans.size() == 1 && unrelated.b.tx_spans.size() == 1,
           "an unrelated resource gives a refusal and no acknowledgement");
+}
+
+// After a dial change the listening before a transmission of our own wish starts again, on the new
+// channel's audio (MIL-STD-188-141B A.5.4.7.1). One controller and the level detector in virtual time:
+// the dial changes at T, and the new channel's audio arrives `lag` ms later.
+struct DialRun {
+    al::Controller ctl;
+    al::Level level{4.0};
+    std::mt19937 rng{1};
+    std::normal_distribution<double> n{0, 300};
+    double t = 0, from = -1, to = -1;  // traffic, 20 dB over the noise, on the audio's time
+    std::vector<double> keyed;
+    std::vector<std::pair<double, std::string>> failed;
+    explicit DialRun(al::Config c = config("TSA")) : ctl(c) {}
+    void run_until(double end) {
+        while (t < end) {
+            t += 10;
+            int16_t x[STEP];
+            const double g = t > from && t <= to ? 10 : 1;
+            for (auto& v : x) v = int16_t(std::clamp(n(rng) * g, -32768.0, 32767.0));
+            level.push(x, STEP, t);
+            ctl.heard(t);
+            ctl.set_busy(level.busy(t), t);
+            ctl.tick(t);
+            if (ctl.take_tx(t)) keyed.push_back(t);
+            for (auto& e : ctl.take_events())
+                if (e.kind == al::Event::FAILED) failed.push_back({t, e.text});
+        }
+    }
+};
+
+static void test_dial_change() {
+    std::printf("listen before transmit after a dial change:\n");
+    const double T = 10000, twt = al::Config{}.twt_ms, cover = al::FEED_STALL_MS;
+
+    // Every request that listens first, quiet and busy new channel.
+    for (int kind = 0; kind < 4; ++kind) {
+        auto c = config("TSA");
+        c.aqc_enabled = kind == 1;
+        c.poll_lqa = kind == 2;
+        const char* name[] = {"call", "AQC call", "poll", "group call"};
+        for (double gap : {0.0, 50.0, 200.0, 500.0})
+            for (double lag : {0.0, 100.0, 300.0})
+                for (bool busy : {false, true}) {
+                    DialRun r(c);
+                    if (busy) r.from = T + lag, r.to = T + lag + 6000;
+                    r.run_until(T);
+                    r.ctl.dial_changed(r.t);
+                    r.run_until(T + gap);
+                    if (kind == 3) CHECK(r.ctl.link_many("TSB,TSC", r.t), "group call taken");
+                    else r.ctl.link("TSB", r.t, "", 0, kind == 1, al::aqc::undeclared_resource, kind == 2);
+                    r.run_until(T + 20000);
+                    const double first = busy ? r.to + twt : T + lag + twt;
+                    const double last = (busy ? r.to + 300 : T + cover) + twt + 100;
+                    CHECK(!r.keyed.empty() && r.keyed.front() >= first && r.keyed.front() <= last,
+                          "%s, gap %.0f, lag %.0f, busy %d: keyed at tune+%.0f, allowed %.0f to %.0f", name[kind], gap,
+                          lag, busy, r.keyed.empty() ? -1 : r.keyed.front() - T, first - T, last - T);
+                }
+    }
+
+    // A scan: the listening starts again at each change.
+    for (double lag : {0.0, 300.0}) {
+        DialRun r;
+        r.run_until(T);
+        r.ctl.link("TSB", r.t);  // listening already done: keyed at once
+        r.run_until(T + 10);
+        CHECK(r.keyed.size() == 1, "same channel, long listened: keyed at once");
+        DialRun s;
+        s.run_until(T);
+        s.ctl.dial_changed(s.t);
+        s.ctl.link("TSB", s.t);
+        double last = s.t;
+        for (int i = 1; i <= 8; ++i) {
+            s.run_until(T + i * 700);
+            s.ctl.dial_changed(last = s.t);
+        }
+        s.run_until(last + 10000);
+        CHECK(!s.keyed.empty() && s.keyed.front() >= last + lag + twt && s.keyed.front() <= last + cover + twt + 20,
+              "scan: keyed %.0f ms after the last change", s.keyed.empty() ? -1 : s.keyed.front() - last);
+    }
+
+    // A dial change during the listening.
+    {
+        DialRun r;
+        r.run_until(500);
+        r.ctl.link("TSB", r.t);
+        r.run_until(1500);
+        r.ctl.dial_changed(r.t);
+        CHECK(r.ctl.next_deadline() && *r.ctl.next_deadline() == 1500 + cover + twt, "next deadline follows");
+        r.run_until(10000);
+        CHECK(!r.keyed.empty() && r.keyed.front() == 1500 + cover + twt, "during listening: keyed at %.0f",
+              r.keyed.empty() ? -1 : r.keyed.front());
+    }
+
+    // The same channel again: the listening already done on it counts (A.5.4.7.1).
+    {
+        DialRun r;
+        r.run_until(T);
+        r.ctl.dial_changed(r.t);
+        r.run_until(T + 5000);
+        r.ctl.link("TSB", r.t);
+        r.run_until(r.t + 10);
+        CHECK(r.keyed.size() == 1, "5 s on the new channel: keyed at once");
+    }
+
+    // The old channel's traffic arriving late, then quiet.
+    {
+        DialRun r;
+        r.from = 5000, r.to = T + 300;
+        r.run_until(T);
+        r.ctl.dial_changed(r.t);
+        r.ctl.link("TSB", r.t);
+        r.run_until(T + 10000);
+        CHECK(!r.keyed.empty() && r.keyed.front() >= T + 300 + twt && r.keyed.front() <= T + cover + twt + 20,
+              "late old traffic: keyed at tune+%.0f", r.keyed.empty() ? -1 : r.keyed.front() - T);
+    }
+
+    // A retry listens again on the new channel.
+    {
+        DialRun r;
+        r.run_until(T);
+        r.ctl.link("TSB", r.t);
+        r.run_until(T + 10);
+        r.run_until(T + 2000);
+        r.ctl.on_tx_done(r.t);
+        r.ctl.dial_changed(r.t);
+        const double change = r.t;
+        r.run_until(change + 20000);
+        CHECK(r.keyed.size() == 2 && r.keyed.back() >= change + cover + twt, "retry at change+%.0f",
+              r.keyed.size() < 2 ? -1 : r.keyed.back() - change);
+    }
+
+    // busy_max_ms: the new listening does not end a call, a busy channel does, and a dial that
+    // never rests ends it too.
+    auto c = config("TSA");
+    c.busy_max_ms = 1500;
+    for (bool busy : {false, true}) {
+        DialRun r(c);
+        if (busy) r.from = T, r.to = T + 20000;
+        r.run_until(T);
+        r.ctl.dial_changed(r.t);
+        r.ctl.link("TSB", r.t);
+        r.run_until(T + 10000);
+        if (!busy)
+            CHECK(r.keyed.size() == 1 && r.failed.empty(), "short limit, quiet new channel: keyed, not failed");
+        else
+            CHECK(r.keyed.empty() && r.failed.size() == 1 && r.failed[0].second == "channel busy" &&
+                  r.failed[0].first == T + 1500, "busy new channel fails at the limit (%.0f)",
+                  r.failed.empty() ? -1 : r.failed[0].first - T);
+    }
+    {
+        c.busy_max_ms = 10000;
+        DialRun r(c);
+        r.run_until(T);
+        r.ctl.dial_changed(r.t);
+        r.ctl.link("TSB", r.t);
+        for (int i = 1; i <= 20; ++i) {
+            r.run_until(T + i * 1000);
+            r.ctl.dial_changed(r.t);
+        }
+        CHECK(r.keyed.empty() && r.failed.size() == 1 && r.failed[0].second == "channel busy" &&
+              r.failed[0].first == T + 10000 + cover + twt, "a scan without end: channel busy at %.0f",
+              r.failed.empty() ? -1 : r.failed[0].first - T);
+    }
+
+    // An answer and an acknowledgment inside a handshake keep their time: the dial changes at every
+    // step after the call left the caller, and each frame goes out when it does without a change.
+    std::vector<std::pair<double, double>> plain_a, plain_b;
+    for (bool changes : {false, true}) {
+        Sim s(config("TSA"), config("TSB"), 10, 1);
+        s.run_until(3000);
+        s.a.ctl.link("TSB", s.t);
+        const bool ok = s.run_until(20000, [&] {
+            if (changes && !s.a.tx_spans.empty()) s.a.ctl.dial_changed(s.t), s.b.ctl.dial_changed(s.t);
+            return s.a.ctl.linked("TSB") && s.b.ctl.linked("TSA");
+        });
+        CHECK(ok, "linked, dial changes %d", changes);
+        if (!changes) plain_a = s.a.tx_spans, plain_b = s.b.tx_spans;
+        else CHECK(s.a.tx_spans == plain_a && s.b.tx_spans == plain_b, "response and acknowledgment not held");
+    }
+
+    // A channel change offer on a link waits for the new channel as well.
+    {
+        auto ca = config("UNITA"), cb = config("UNITB");
+        ca.aqc_enabled = cb.aqc_enabled = true;
+        Sim s(ca, cb, 32, 37);
+        s.a.ctl.link("UNITB", s.t, "", 0, true);
+        CHECK(s.run_until(12000, [&] { return s.a.ctl.linked("UNITB") && s.b.ctl.linked("UNITA"); }), "AQC link");
+        s.run_until(s.t + 5000);
+        s.a.ctl.dial_changed(s.t), s.b.ctl.dial_changed(s.t);
+        const double change = s.t;
+        const size_t n = s.a.tx_spans.size();
+        CHECK(s.a.ctl.offer_channel("UNITB", {1, 2, false, true}, s.t), "offer taken");
+        s.run_until(change + 8000);
+        CHECK(s.a.tx_spans.size() > n && s.a.tx_spans[n].first >= change + cover + twt, "offer at change+%.0f",
+              s.a.tx_spans.size() > n ? s.a.tx_spans[n].first - change : -1);
+    }
+}
+
+// Another transmitter of this station keys (LOCAL-TX ON to OFF): a call of our own wish listens Twt again after
+// it, on audio that arrives `lag` ms late (MIL-STD-188-141B A.5.4.7). A station heard from OFF on holds the call.
+static void test_own_key() {
+    std::printf("listen before transmit after another transmission of the station:\n");
+    const double T = 10000, off = 30000, twt = al::Config{}.twt_ms, cover = al::FEED_STALL_MS;
+    for (bool during : {false, true})  // the call asked during the other key, or at its end
+        for (double lag : {100.0, 500.0, 900.0})
+            for (bool busy : {false, true}) {
+                DialRun r;
+                if (busy) r.from = off + lag, r.to = off + lag + 6000;
+                r.run_until(T);
+                r.level.local_tx(true, r.t);
+                if (during) r.ctl.hold(r.t);  // the node's data send holds the radio
+                if (during) r.ctl.link("TSB", r.t);
+                r.run_until(off);
+                r.ctl.own_key_over(r.t);
+                r.level.local_tx(false, r.t);
+                if (during) r.ctl.unhold(r.t);
+                else r.ctl.link("TSB", r.t);
+                r.run_until(off + 20000);
+                const double first = busy ? r.to + twt : off + cover + twt;
+                const double last = (busy ? r.to + 300 : off + cover) + twt + 100;
+                CHECK(!r.keyed.empty() && r.keyed.front() >= first && r.keyed.front() <= last && r.failed.empty(),
+                      "during %d, lag %.0f, busy %d: keyed at off+%.0f, allowed %.0f to %.0f", during, lag, busy,
+                      r.keyed.empty() ? -1 : r.keyed.front() - off, first - off, last - off);
+            }
+
+    // Our own frame's key ends before its TXDONE: nothing is listened again for it.
+    {
+        DialRun r;
+        r.run_until(T);
+        r.ctl.link("TSB", r.t);
+        r.run_until(T + 10);
+        CHECK(r.keyed.size() == 1 && r.ctl.transmitting(), "our call is on the key");
+        std::vector<std::string> lines;
+        r.ctl.diagnostic = [&](const std::string& line, bool) { lines.push_back(line); };
+        r.ctl.own_key_over(r.t);
+        CHECK(std::find(lines.begin(), lines.end(), "station key over") == lines.end(), "own frame: no new listening");
+    }
+
+    // An answer and an acknowledgment keep their time, also with another key's end at every step.
+    std::vector<std::pair<double, double>> plain_a, plain_b;
+    for (bool keys : {false, true}) {
+        Sim s(config("TSA"), config("TSB"), 10, 1);
+        s.run_until(3000);
+        s.a.ctl.link("TSB", s.t);
+        const bool ok = s.run_until(20000, [&] {
+            if (keys && !s.a.tx_spans.empty()) s.a.ctl.own_key_over(s.t), s.b.ctl.own_key_over(s.t);
+            return s.a.ctl.linked("TSB") && s.b.ctl.linked("TSA");
+        });
+        CHECK(ok, "linked, other keys %d", keys);
+        if (!keys) plain_a = s.a.tx_spans, plain_b = s.b.tx_spans;
+        else CHECK(s.a.tx_spans == plain_a && s.b.tx_spans == plain_b, "response and acknowledgment not held");
+    }
+}
+
+// A receive input that delivers nothing, or digital zeros, is not a quiet channel: no call of our own wish goes
+// out (MIL-STD-188-141B A.5.4.7). The driver reports sound with sound(); here from T on, every `step` ms.
+static void test_no_receive_sound() {
+    std::printf("no receive sound:\n");
+    const double T = 10000, twt = al::Config{}.twt_ms, stall = al::FEED_STALL_MS;
+    const std::string why = "no receive sound: the station cannot listen before it calls";
+    {
+        auto c = config("TSA");
+        c.busy_max_ms = 8000;
+        DialRun r(c);
+        r.ctl.expect_sound();
+        r.run_until(T);
+        r.ctl.link("TSB", r.t);
+        r.run_until(T + 30000);
+        CHECK(r.keyed.empty() && r.failed.size() == 1 && r.failed[0].second == why &&
+              r.failed[0].first <= T + c.busy_max_ms + stall + twt + 20,
+              "never any sound: not keyed, failed with the reason at %.0f: %s",
+              r.failed.empty() ? -1 : r.failed[0].first - T, r.failed.empty() ? "-" : r.failed[0].second.c_str());
+    }
+    for (double step : {10.0, 900.0, 5000.0}) {  // sound every `step` ms; 5000: gaps longer than FEED_STALL_MS
+        DialRun r;
+        r.ctl.expect_sound();
+        for (double t = 10; t <= T; t += step) r.run_until(t), r.ctl.sound(r.t);
+        r.ctl.link("TSB", r.t);
+        const double asked = r.t;
+        for (double t = asked + 10; t < asked + 4000; t += step) r.run_until(t), r.ctl.sound(r.t);
+        if (step < stall)
+            CHECK(!r.keyed.empty() && r.keyed.front() <= asked + 20, "gaps of %.0f ms hold nothing", step);
+        else
+            CHECK(r.keyed.empty(), "gaps of %.0f ms: not keyed", step);
+    }
+    {
+        DialRun r;  // the sound comes back: Twt from then
+        r.ctl.expect_sound();
+        r.run_until(T);
+        r.ctl.link("TSB", r.t);
+        r.run_until(T + 5000);
+        CHECK(r.keyed.empty(), "no sound: not keyed");
+        const double back = r.t;
+        while (r.t < back + 6000) r.ctl.sound(r.t), r.run_until(r.t + 10);
+        CHECK(!r.keyed.empty() && r.keyed.front() >= back + twt - 20 && r.keyed.front() <= back + twt + 40,
+              "keyed %.0f ms after the sound came back", r.keyed.empty() ? -1 : r.keyed.front() - back);
+    }
+    // The called station reads no sound at all: its answer goes out at its time.
+    Sim s(config("TSA"), config("TSB"), 10, 1);
+    s.b.ctl.expect_sound();
+    s.run_until(3000);
+    s.a.ctl.link("TSB", s.t);
+    CHECK(s.run_until(20000, [&] { return s.a.ctl.linked("TSB") && s.b.ctl.linked("TSA"); }), "answer not held");
 }
 
 static void test_lqa_poll() {
@@ -1507,6 +1811,9 @@ int main(int argc, char** argv) {
     test_amd();
     test_extended();
     test_busy();
+    test_dial_change();
+    test_own_key();
+    test_no_receive_sound();
     test_floor_after_key();
     test_crossed();
     test_not_keyed();

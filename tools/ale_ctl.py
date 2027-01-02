@@ -418,6 +418,9 @@ class Manager:
         self.next_try = 0.0
         self.alts = {}     # frame number: the other reply's WAV, announced with a prepared RLSU reply (TX alt=)
         self.frames = {}   # frame number: {"claim", "file", "peer", "state"} while gale-key keys it
+        # The frames still being keyed when ale-link stopped: their key's end is still to come. A new ale-link counts
+        # its frames from 1 again, but none is ordered under a claim that is still keyed (frame_refusal).
+        self.stopped = {}
         # claim: an ALE frame that waits for the ARQ frame withdrawn for it (on_tx, arq_over): {"arq", "tx", "since"}
         self.after_arq = {}
         self.lqa_memory = {}  # (service, peer, channel): (monotonic time, directional measurements or failed)
@@ -771,6 +774,7 @@ class Manager:
             self.proc = None
             self.r.log("ale-link-stop", ok=ok, why=why)
         self.why = why
+        self.stopped.update(self.frames)
         self.frames.clear()
         self.alts.clear()
         self.after_arq.clear()
@@ -794,9 +798,10 @@ class Manager:
         """None when a claim with `to` may be taken, else why (the claim's refusal)."""
         if kind not in ("operator", "automatic"):
             return "a claim with to is an operator or automatic claim: it keys ALE frames"
+        # Alex, 2026-12-01: only the operator places a call from the unit.
         if self.r.unit() and kind != "operator":
             return (f"no automatic ALE call to {to} from the 857Draws unit: only the operator places a call "
-                    "there (Alex, 2026-12-01)")
+                    "there")
         if not call_kind(to):
             return "to must be an individual ALE address, group, AllCall or AnyCall"
         why = self.radio()[1] or self.service_refusal(svc)
@@ -1435,6 +1440,14 @@ class Manager:
             self.r.metadata.finish(("ale", n), rep, unit_times)
         f = self.frames.pop(n, None)
         if f is None:
+            f = self.stopped.pop(n, None)  # ale-link stopped during this frame: only the key's end is left
+            if f is not None:
+                c = self.r.claim_by_id(f["claim"])
+                if c is not None:
+                    self.key(c, False, self.audio_start(rep, unit_times))
+                self.r.remove_spool(f["file"])
+                if f.get("alt"):
+                    self.r.remove_spool(f["alt"])
             return
         c = self.r.claim_by_id(f["claim"])
         if c is not None:

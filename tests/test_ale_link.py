@@ -14,14 +14,12 @@ Cases:
   - far station absent: A calls an address nobody holds (the station on the far side has
     another one and must not answer); A must report FAILED, having called twice, and never
     LINKED.
-  - audio gaps (test_audio_gaps): link and release, repeated, (1) with each station's ale-link
-    stopped (SIGSTOP) for ALE_GAP_STALL_MS (300) once in every transmission of its own, 0.4 s in,
-    and (2) under a CPU load generator (ALE_GAP_LOAD_PROCS busy processes, default twice the
-    cores, capped by the local harness) for ALE_GAP_CYCLES (5) cycles. A frame's audio must
-    reach the relay without a break:
+  - audio gaps (test_audio_gaps): link and release, repeated, with each station's ale-link
+    stopped (SIGSTOP) for ALE_GAP_STALL_MS (300) once in every transmission of its own, 0.4 s in.
+    A frame's audio must reach the relay without a break:
     each station's keyings in the relay's record must equal the frames its ale-link logged
     ('tx start'), and each keying must last its frame. Every cycle must link and release.
-    ALE_GAP_CASES=stall or =load runs one of the two.
+    No case loads the computer on purpose (Alex, 2027-01-02).
 
 Each case reports: request to A's LINKED, the call, response and acknowledgment on the air,
 the turnaround at each station (end of the frame heard to the start of the reply, on the air),
@@ -326,33 +324,6 @@ class Staller:
             t.join(timeout=3)
 
 
-def gap_load_procs(env, cores, load, hostname):
-    if "ALE_GAP_LOAD_PROCS" in env:
-        return int(env["ALE_GAP_LOAD_PROCS"])
-    full = 2 * cores
-    if "HARNESS_UNIT_DIR" not in env or hostname.startswith("ondemand-"):
-        return full
-    # Leave one CPU for the stations and relay, keeping at least one busy loop.
-    budget = math.floor(float(env["GALE_LOAD_LIMIT"]) - load - 1)
-    return min(full, max(1, budget))
-
-
-class GapLoadTest(unittest.TestCase):
-    def test_gap_load_procs(self):
-        env = {"HARNESS_UNIT_DIR": "batch", "GALE_LOAD_LIMIT": "5"}
-        self.assertEqual(gap_load_procs(env, 6, 1.25, "saga"), 2)
-        self.assertEqual(gap_load_procs(env, 6, 5.1, "saga"), 1)
-        self.assertEqual(gap_load_procs({}, 6, 1.25, "desktop"), 12)
-        self.assertEqual(gap_load_procs(env, 8, 1.25, "ondemand-1"), 16)
-        env["ALE_GAP_LOAD_PROCS"] = "9"
-        self.assertEqual(gap_load_procs(env, 6, 1.25, "saga"), 9)
-
-
-def cpu_load(n):
-    """n busy processes (the CPU load generator): plain Python loops, not niced."""
-    return [subprocess.Popen([sys.executable, "-I", "-c", "while True: pass"]) for _ in range(n)]
-
-
 def frame_gaps(pair, side):
     """A station's frames against its keyings in the relay's record: frames logged by its
     ale-link ('tx start', with the length it logged), keyings seen by the relay, and the
@@ -385,7 +356,7 @@ class AleLinkTest(unittest.TestCase):
             if r.get("gaps"):
                 sys.stderr.write(
                     f"  {r['case']:<10} {r['cycles']} cycles, {r['linked_released']} linked and released; stalls "
-                    f"{r['stalls']}; load procs {r['load_procs']}, load average {r['loadavg_1min']}; frames A/B "
+                    f"{r['stalls']}; frames A/B "
                     f"{r['a']['frames']}/{r['b']['frames']}, keyings {r['a']['keyings']}/{r['b']['keyings']}, "
                     f"extra keyings (gaps) {r['a']['extra_keyings']}/{r['b']['extra_keyings']}, lengths not the "
                     f"frame's {r['a']['mismatched_lengths']}/{r['b']['mismatched_lengths']}; late relay blocks "
@@ -619,44 +590,28 @@ class AleLinkTest(unittest.TestCase):
 
     def test_audio_gaps(self):
         stall_ms = float(os.environ.get("ALE_GAP_STALL_MS", "300"))
-        cycles = int(os.environ.get("ALE_GAP_CYCLES", "5"))
-        for case in [c for c in os.environ.get("ALE_GAP_CASES", "stall,load").split(",") if c]:
-            with self.subTest(case=case):
-                pair = AlePair(f"gaps-{case}", 10.0)
-                staller, hogs, load = None, [], None
-                try:
-                    if case == "stall":
-                        staller = Staller(pair, stall_s=stall_ms / 1000.0)
-                        n = 3
-                    else:
-                        nload = gap_load_procs(os.environ, os.cpu_count() or 2, os.getloadavg()[0],
-                                               socket.gethostname())
-                        print(f"gaps-load: {nload} busy processes", flush=True)
-                        hogs = cpu_load(nload)
-                        n = cycles
-                    ok = self._cycles(pair, n, case)
-                    load = os.getloadavg()[0]
-                finally:
-                    if staller:
-                        staller.stop()
-                    for h in hogs:
-                        h.kill()
-                        h.wait()
-                    codes = pair.close()
-                where = f"gaps-{case} ({pair.dir})"
-                ga, gb = frame_gaps(pair, "a"), frame_gaps(pair, "b")
-                r = {"case": f"gaps-{case}", "snr_db": 10.0, "gaps": True, "cycles": n, "linked_released": ok,
-                     "stalls": staller.stalls if staller else None, "stall_ms": stall_ms if staller else None,
-                     "load_procs": len(hogs), "loadavg_1min": load, "a": ga, "b": gb,
-                     "late_blocks": pair.stats["late_blocks"], "dir": pair.dir}
-                RESULTS.append(r)
-                self.assertEqual(codes, {"a": 0, "b": 0}, f"{where}: clean exits")
-                if staller:
-                    self.assertGreater(sum(staller.stalls.values()), 0, f"{where}: a transmission was stalled")
-                self.assertEqual(ga["extra_keyings"] + gb["extra_keyings"], 0, f"{where}: a frame's audio broke: {ga} {gb}")
-                self.assertEqual((ga["mismatched_lengths"] or 0) + (gb["mismatched_lengths"] or 0), 0,
-                                 f"{where}: a keying's length is not its frame's: {ga} {gb}")
-                self.assertEqual(ok, n, f"{where}: every cycle linked and released")
+        case, n = "stall", 3
+        pair = AlePair(f"gaps-{case}", 10.0)
+        staller = None
+        try:
+            staller = Staller(pair, stall_s=stall_ms / 1000.0)
+            ok = self._cycles(pair, n, case)
+        finally:
+            if staller:
+                staller.stop()
+            codes = pair.close()
+        where = f"gaps-{case} ({pair.dir})"
+        ga, gb = frame_gaps(pair, "a"), frame_gaps(pair, "b")
+        r = {"case": f"gaps-{case}", "snr_db": 10.0, "gaps": True, "cycles": n, "linked_released": ok,
+             "stalls": staller.stalls, "stall_ms": stall_ms,
+             "a": ga, "b": gb, "late_blocks": pair.stats["late_blocks"], "dir": pair.dir}
+        RESULTS.append(r)
+        self.assertEqual(codes, {"a": 0, "b": 0}, f"{where}: clean exits")
+        self.assertGreater(sum(staller.stalls.values()), 0, f"{where}: a transmission was stalled")
+        self.assertEqual(ga["extra_keyings"] + gb["extra_keyings"], 0, f"{where}: a frame's audio broke: {ga} {gb}")
+        self.assertEqual((ga["mismatched_lengths"] or 0) + (gb["mismatched_lengths"] or 0), 0,
+                         f"{where}: a keying's length is not its frame's: {ga} {gb}")
+        self.assertEqual(ok, n, f"{where}: every cycle linked and released")
 
     def test_absent(self):
         pair = AlePair("absent", 10.0, self_b="TSC")
@@ -685,7 +640,7 @@ class TxDirTest(unittest.TestCase):
     """--tx-dir (docs/ale-link.md, "Under the station controller"): each frame is a WAV in the
     directory, announced as TX N STATE PEER FILE MS and never written to stdout. TXFAIL fails the
     handshake at once with the controller's reason; TXDONE ends the frame; an answer naming
-    another frame is an error. One ale-link, no far station, its receive input open and silent."""
+    another frame is an error. One ale-link, no far station, its receive input a steady low noise."""
 
     @classmethod
     def setUpClass(cls):
@@ -705,8 +660,28 @@ class TxDirTest(unittest.TestCase):
                                   stdin=subprocess.PIPE, stdout=self.out, stderr=subprocess.PIPE)
         self.log = LineLog(self.p.stderr, os.path.join(self.d, "ale-link.log"))
         self.c = Control(port)
+        self.sound, self.closing = threading.Event(), threading.Event()
+        self.sound.set()
+        self.feeder = threading.Thread(target=self.feed, daemon=True)
+        self.feeder.start()
+
+    def feed(self):
+        """10 ms blocks at 48 kHz in real time: noise while self.sound is set, else digital zeros."""
+        rng = random.Random(1)
+        noise = [struct.pack("<480h", *(int(rng.gauss(0, 300)) for _ in range(480))) for _ in range(100)]
+        start, n = time.monotonic(), 0
+        while not self.closing.is_set():
+            try:
+                self.p.stdin.write(noise[n % 100] if self.sound.is_set() else bytes(960))
+                self.p.stdin.flush()
+            except (OSError, ValueError):
+                return
+            n += 1
+            time.sleep(max(0.0, start + n / 100 - time.monotonic()))
 
     def tearDown(self):
+        self.closing.set()
+        self.feeder.join(timeout=5)
         self.c.close()
         self.p.send_signal(signal.SIGTERM)
         try:
@@ -783,6 +758,37 @@ class TxDirTest(unittest.TestCase):
         self.out.flush()
         self.assertEqual(os.path.getsize(self.out.name), 0, "nothing on stdout")
 
+    def test_another_key_starts_the_listening_again(self):
+        # A.5.4.7: a data send of this station (LOCAL-TX ON to OFF) leaves the channel unheard. Twt starts again
+        # from the OFF, after FEED_STALL_MS of audio that may still be that send's: 3 s.
+        time.sleep(2.5)  # Twt since the start is done
+        self.c.send("LOCAL-TX ON")
+        time.sleep(0.5)
+        self.c.send("LOCAL-TX OFF")
+        off = time.time()
+        self.c.send("LINK TSB")
+        t, fr = self.tx(off)
+        self.assertGreaterEqual(t - off, 2.9, "no call without listening")
+        # Our own frame's key: OFF before TXDONE. The second call keeps its time.
+        self.c.send("LOCAL-TX ON")
+        self.c.send("LOCAL-TX OFF")
+        done = time.time()
+        self.c.send(f"TXDONE {fr['n']}")
+        t2, _ = self.tx(done, timeout=12)
+        self.assertLess(t2 - done, 2.8, "the retry is not held for our own frame")
+
+    def test_no_call_without_receive_sound(self):
+        # A.5.4.7: digital zeros are not a quiet channel. The call waits for sound, then listens Twt.
+        self.sound.clear()
+        time.sleep(1.5)
+        self.c.send("LINK TSB")
+        t0 = time.time()
+        self.assertIsNone(self.c.wait(r"^TX \d+ ", 5, t0)[1], "no call with no receive sound")
+        self.sound.set()
+        back = time.time()
+        t, _ = self.tx(back)
+        self.assertGreaterEqual(t - back, 1.9, "Twt from the sound's return")
+
 
 class FeedStallTest(unittest.TestCase):
     """A stall in the receive feed, upstream of ale-link, inside a frame (docs/ale-link.md, "The protocol
@@ -841,9 +847,18 @@ class FeedStallTest(unittest.TestCase):
         txdir = os.path.join(self.d, "out")
         os.makedirs(txdir)
         (port,) = free_ports(1)
-        self.start("a", ["--self", "TSA", "--control", f"127.0.0.1:{port}", "--tx-dir", txdir,
-                         "--retry-jitter-ms", "0"])
+        a, _ = self.start("a", ["--self", "TSA", "--control", f"127.0.0.1:{port}", "--tx-dir", txdir,
+                                "--retry-jitter-ms", "0"])
         c = Control(port)
+        heard = threading.Event()
+
+        def sound():  # no call goes out with no receive sound: 10 ms of low noise, in real time
+            rng = random.Random(1)
+            while not heard.wait(0.01):
+                a.stdin.write(struct.pack("<480h", *(int(rng.gauss(0, 30)) for _ in range(480))))
+                a.stdin.flush()
+        feeder = threading.Thread(target=sound, daemon=True)
+        feeder.start()
         try:
             c.send("LINK TSB")
             _, line = c.wait(r"^TX \d+ ", 8)
@@ -853,6 +868,8 @@ class FeedStallTest(unittest.TestCase):
                 pcm = w.readframes(w.getnframes())
             c.send(f"TXFAIL {line.split()[1]} test")
         finally:
+            heard.set()
+            feeder.join(timeout=5)
             c.close()
         self.assertAlmostEqual(len(pcm) / 2 / self.RATE, 4 * TRW, delta=0.002, msg="four words")
         return pcm

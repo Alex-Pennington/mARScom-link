@@ -1811,7 +1811,8 @@ class Manager:
     # -- SIS with the node
     def submit(self, cid, svc, kind, req):
         """A core request with ARQ (transmission mode 1): to the node, for the linked station's node. None when
-        taken; (reason, why) to reject now."""
+        taken; (reason, why) to reject now. req's arq_peer names the message's recipient, always: the node sends to
+        the linked station alone, so a request for another station, or with no recipient, is rejected."""
         rej = sis.UD_REJ_NODE_NOT_RESPONDING
         if not self.program():
             return rej, "this station runs no 5066 node (s5066-node is not set): no ARQ"
@@ -1823,8 +1824,15 @@ class Manager:
         if peer is None:
             return rej, role
         expected = req.get("arq_peer")
-        if expected and self.node_addr(expected) != paddr:
-            return rej, "no ALE link is up to this message's recipient"
+        if not expected or self.node_addr(expected) != paddr:
+            label = self.peer_label(svc, peer)
+            if not expected:
+                said = "this message came with no recipient"
+            elif expected.upper() == "ALL" or self.node_addr(expected) is not None:
+                said = f"this message is for {expected}"
+            else:
+                said = f"this station does not know {expected} as an address of {label}"
+            return rej, f"the link to {label} is up, and {said}. End that link, then send the message again"
         if peer in self.breaking:
             return rej, "the link is being ended (the end key's PHYSICAL LINK BREAK): no ARQ"
         if kind == "automatic":
@@ -1969,13 +1977,24 @@ LOCAL_CAUSES = (
     ("tuner", "the antenna tuner was not ready"),
 )
 OTHER_CAUSE = "the station controller refused it (status.arq.refused has the reason)"
-# The PTT owner took the order and did not report it keyed (gale_rx arq_key_done): it may or may not have been sent.
-UNCONFIRMED = "not keyed: "
+# The PTT owner did not report it keyed, and it may have gone out, or it went out in part: the words of gale_rx
+# arq_key_done and radio_head.py that say so. Looked for anywhere in the reason: a cancelled one has the link's end
+# in front. A refusal before the key ("not keyed: ...") holds none of them.
+UNCONFIRMED = ("keyed, then cut short: ", "keyed, then: ", "cut on the air: ", "may have gone out",
+               "The Pi had no word", "Connection to the Pi lost")
 UNCONFIRMED_CAUSE = "the transmit key did not report it keyed"
+# gale-key could not send PTT off (gale_key key_and_play): the operator must act, so these words are the cause
+# whatever else failed.
+PTT_STUCK = "PTT OFF COULD NOT BE SENT"
+PTT_STUCK_CAUSE = f"{PTT_STUCK}: switch the radio off, it may still transmit"
+
+
+def unconfirmed(why):
+    return any(words in why for words in UNCONFIRMED)
 
 
 def local_cause(why):
-    if why.startswith(UNCONFIRMED):
+    if unconfirmed(why):
         return UNCONFIRMED_CAUSE
     return next((words for part, words in LOCAL_CAUSES if part in why), OTHER_CAUSE)
 
@@ -1986,12 +2005,14 @@ def reject_text(entries, why):
     the air: the local cause alone. Some on the air and some refused: why, and the refusals after it. A cancelled one
     counts only when none went: an ALE link's end cancels frames in ordinary running."""
     sent = sum(e["result"] == "sent" for e in entries)
-    failed = [e for e in entries if e["result"] == "refused" or (not sent and e["result"] == "cancelled")]
+    stuck = [e for e in entries if PTT_STUCK in e["why"]]  # also a cancelled one: the radio may still transmit
+    failed = [e for e in entries
+              if e["result"] == "refused" or e in stuck or (not sent and e["result"] == "cancelled")]
     if not failed:
         return why
     causes = collections.Counter(local_cause(e["why"]) for e in failed)
-    cause = causes.most_common(1)[0][0]
-    unsure = any(e["why"].startswith(UNCONFIRMED) or (e["result"] == "taken" and e.get("state") == "ordered")
+    cause = PTT_STUCK_CAUSE if stuck else causes.most_common(1)[0][0]
+    unsure = any(unconfirmed(e["why"]) or (e["result"] == "taken" and e.get("state") == "ordered")
                  for e in entries)
     if sent:
         did = "has no confirmation for" if unsure else "did not send"

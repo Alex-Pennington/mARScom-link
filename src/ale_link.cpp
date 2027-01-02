@@ -320,6 +320,7 @@ int main(int argc, char** argv) {
         ctl.on_word(w, w.t_end);
     }, cfg.aqc_enabled);
     al::Level level(busy_db);
+    ctl.expect_sound();
     ctl.diagnostic = [&](const std::string& line, bool include_level) {
         if (include_level) logf("%s %s", line.c_str(), level.readings().c_str());
         else logf("%s", line.c_str());
@@ -514,10 +515,11 @@ int main(int argc, char** argv) {
             return;
         }
         if (verb == "DIAL-CHANGED") {
-            ctl.dial_changed();
+            ctl.dial_changed(now);
             return;
         }
         if (verb == "LOCAL-TX" && (addr == "ON" || addr == "OFF")) {
+            if (c.local_tx && addr == "OFF") ctl.own_key_over(now);
             c.local_tx = addr == "ON";
             return;
         }
@@ -712,6 +714,7 @@ int main(int argc, char** argv) {
             in16.resize(ns);
             for (size_t i = 0; i < ns; ++i) in16[i] = int16_t(inbuf[2 * i] | inbuf[2 * i + 1] << 8);
             inbuf.erase(inbuf.begin(), inbuf.begin() + long(2 * ns));
+            if (std::any_of(in16.begin(), in16.end(), [](int16_t v) { return v != 0; })) ctl.sound(now);
             d8.clear();
             dec.process(in16.data(), ns, d8);
             // The last sample arrived now; earlier ones earlier, at the audio rate.
