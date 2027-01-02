@@ -28,7 +28,7 @@
 //                         (MIL-STD-188-141B A.5.4.7.3, emergency use). The call and its retry only. For a
 //                         person's order, never automatic. Every other gate stays (the frame is keyed as any
 //                         other). It ends with that call, and when this client goes. STATUS shows
-//                         override=operator:ADDR while it stands.
+//                         override=operator:ADDR while it stands. Under a HOLD it waits, with no time limit.
 //                         With VISIT MS it is the first channel of a round: one call, no retry. The round's
 //                         later channels are plain LINK VISIT and listen.
 //   DIAL-CHANGED [KEY]    the radio's dial or mode changed; KEY names the new channel, and its noise floor is
