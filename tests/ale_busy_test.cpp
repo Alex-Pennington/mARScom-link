@@ -654,7 +654,7 @@ void stand_110a() {
         al::Config cfg = Call::cfg();
         std::unique_ptr<al::Controller> ctl;
         const auto make = [&] {
-            ctl = std::make_unique<al::Controller>(cfg);
+            ctl = std::make_unique<al::Controller>(cfg, air.t);
         };
         make();
         double clear_ms = 0, keyed_at = -1, tx_end = -1;
