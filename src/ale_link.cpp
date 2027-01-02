@@ -27,6 +27,8 @@
 //                         person's order, never automatic. Every other gate stays (the frame is keyed as any
 //                         other). It ends with that call, and when this client goes. STATUS shows
 //                         override=operator:ADDR while it stands.
+//                         It is not a VISIT of a round: when LINK ADDR VISIT MS is merged here, LINK-OVERRIDE
+//                         must accept VISIT MS too, so that a round's ordered first channel stays one call.
 //   DIAL-CHANGED [KEY]    the radio's dial or mode changed; KEY names the new channel, and its noise floor is
 //                         kept under that name
 //   RELEASE ADDR          end the link to ADDR (a TWAS frame)
