@@ -28,9 +28,12 @@
 #include "Word/ale_word.h"
 
 #include <algorithm>
+#include <array>
+#include <complex>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
@@ -412,7 +415,142 @@ private:
     bool last_valid_corrected_ = false;
 };
 
-// Channel busy on level (listen before transmit, A.5.4.7): the power of each block of
+// What a signal shows that noise does not, with no noise floor needed (listen before transmit, A.5.4.7.2:
+// detect traffic, Table A-I). Two tests on 8 kHz audio, high-passed at 300 Hz:
+//   a narrow peak: a bin of the spectrum (31 Hz, the mean of the last TONE_BLOCKS blocks) PEAK_RATIO
+//       over the higher of the medians on its two sides (carrier, FSK, ALE tones, voice harmonics). The
+//       higher side, so the edge of the receiver's filter is not a peak.
+//   a flat envelope: the median kurtosis of the last KURT_BLOCKS blocks is under KURT_MAX. Gaussian
+//       noise reads 3; a single-carrier PSK (110A, 4285, 4529) or a few tones read less, in any filter.
+// Noise of any level reads neither. A signal with neither (OFDM, a noise-like jammer, a PSK that is very
+// weak or badly faded) is left to the level.
+class SignalShape {
+public:
+    static constexpr size_t N = 256;  // FFT length
+    static constexpr size_t TONE_BLOCKS = 5, KURT_BLOCKS = 20, KURT_MIN_BLOCKS = 10;
+    static constexpr double PEAK_RATIO = 6.0, KURT_MAX = 2.75;
+    static constexpr int LOW_BIN = 10, HIGH_BIN = 96;  // 312 to 3000 Hz
+
+    SignalShape() {
+        const double pi = std::acos(-1.0), w = 2 * pi * 300 / 8000, cw = std::cos(w);
+        const double q[2] = {0.54119610, 1.30656296};  // a 4th-order Butterworth
+        for (int k = 0; k < 2; ++k) {
+            const double al = std::sin(w) / (2 * q[k]), a0 = 1 + al;
+            hp_[k] = {(1 + cw) / 2 / a0, -(1 + cw) / a0, (1 + cw) / 2 / a0, -2 * cw / a0, (1 - al) / a0, 0, 0};
+        }
+        for (size_t i = 0; i < N; ++i) {
+            window_[i] = 0.5 - 0.5 * std::cos(2 * pi * double(i) / N);
+        }
+        for (size_t i = 0; i < N / 2; ++i) twiddle_[i] = std::polar(1.0, -2 * pi * double(i) / N);
+    }
+
+    void reset() {
+        for (auto& b : hp_) b.z1 = b.z2 = 0;
+        spectra_.clear();
+        kurt_.clear();
+        tone_hz_ = 0;
+        peak_ = 0;
+        median_kurt_ = 3;
+    }
+
+    // One block of audio, at least N samples.
+    void push(const int16_t* x, size_t n) {
+        if (n < N) return;
+        y_.resize(n);
+        double m2 = 0, m4 = 0;
+        for (size_t i = 0; i < n; ++i) {
+            double v = x[i];
+            for (auto& b : hp_) {
+                const double o = b.b0 * v + b.z1;
+                b.z1 = b.b1 * v - b.a1 * o + b.z2;
+                b.z2 = b.b2 * v - b.a2 * o;
+                v = o;
+            }
+            y_[i] = v;
+            m2 += v * v;
+            m4 += v * v * v * v;
+        }
+        kurt_.push_back(m2 > 0 ? m4 * double(n) / (m2 * m2) : 3.0);
+        if (kurt_.size() > KURT_BLOCKS) kurt_.pop_front();
+        std::array<double, N / 2> power{};
+        std::array<std::complex<double>, N> f;
+        for (size_t at = 0; at + N <= n; at += N / 2) {
+            for (size_t i = 0; i < N; ++i) f[i] = y_[at + i] * window_[i];
+            fft(f);
+            for (size_t k = 0; k < N / 2; ++k) power[k] += std::norm(f[k]);
+        }
+        spectra_.push_back(power);
+        if (spectra_.size() > TONE_BLOCKS) spectra_.pop_front();
+        judge();
+    }
+
+    bool tone() const { return peak_ > PEAK_RATIO; }
+    bool flat_envelope() const { return kurt_.size() >= KURT_MIN_BLOCKS && median_kurt_ < KURT_MAX; }
+    bool signal() const { return tone() || flat_envelope(); }
+    double tone_hz() const { return tone_hz_; }
+    double peak() const { return peak_; }
+    double kurtosis() const { return median_kurt_; }
+
+private:
+    struct Biquad {
+        double b0, b1, b2, a1, a2, z1, z2;
+    };
+
+    void fft(std::array<std::complex<double>, N>& a) const {
+        for (size_t i = 1, j = 0; i < N; ++i) {
+            size_t bit = N >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j |= bit;
+            if (i < j) std::swap(a[i], a[j]);
+        }
+        for (size_t len = 2; len <= N; len <<= 1)
+            for (size_t i = 0; i < N; i += len)
+                for (size_t k = 0; k < len / 2; ++k) {
+                    const auto u = a[i + k], v = a[i + k + len / 2] * twiddle_[k * (N / len)];
+                    a[i + k] = u + v;
+                    a[i + k + len / 2] = u - v;
+                }
+    }
+
+    void judge() {
+        if (kurt_.size() >= KURT_MIN_BLOCKS) {
+            std::vector<double> m(kurt_.begin(), kurt_.end());
+            std::nth_element(m.begin(), m.begin() + long(m.size() / 2), m.end());
+            median_kurt_ = m[m.size() / 2];
+        }
+        peak_ = 0;
+        tone_hz_ = 0;
+        if (spectra_.size() < TONE_BLOCKS) return;
+        std::array<double, N / 2> p{};
+        for (const auto& s : spectra_)
+            for (size_t k = 0; k < p.size(); ++k) p[k] += s[k];
+        for (int k = LOW_BIN; k <= HIGH_BIN; ++k) {
+            if (p[k] < p[k - 1] || p[k] < p[k + 1]) continue;
+            std::array<double, 8> left, right;
+            for (int i = 0; i < 8; ++i) {
+                left[i] = p[k - 3 - i];
+                right[i] = p[k + 3 + i];
+            }
+            std::nth_element(left.begin(), left.begin() + 4, left.end());
+            std::nth_element(right.begin(), right.begin() + 4, right.end());
+            const double side = std::max(left[4], right[4]);
+            if (side > 0 && p[k] / side > peak_) {
+                peak_ = p[k] / side;
+                tone_hz_ = k * 8000.0 / N;
+            }
+        }
+    }
+
+    Biquad hp_[2];
+    std::array<double, N> window_{};
+    std::array<std::complex<double>, N / 2> twiddle_{};
+    std::vector<double> y_;
+    std::deque<std::array<double, N / 2>> spectra_;
+    std::deque<double> kurt_;
+    double tone_hz_ = 0, peak_ = 0, median_kurt_ = 3;
+};
+
+// Channel busy (listen before transmit, A.5.4.7): the power of each block of
 // `block_ms`, against a noise floor. Busy while a block is more than `margin_db` over the floor,
 // and `hang_ms` after. A block holding digital silence (our own transmission: the receiver is
 // muted), even in part, is skipped. The floor goes down only to the median block of the last
@@ -422,7 +560,12 @@ private:
 // key's onset read 6 to 14 dB under the channel's noise with too few zero samples to be
 // skipped, and when the floor followed them down at once, plain noise read busy for up to
 // 21 s after our key (choice 6, 2026-12-01, docs/ale-link.md "Listen before transmit and the
-// floor"). margin_db <= 0 turns it off.
+// floor"). margin_db <= 0 turns all of it off.
+// A level alone cannot tell a steady signal from a louder noise: the floor would follow it. So SignalShape
+// looks at each block too. While it sees a signal, and KEEP_MS after, the channel reads busy however weak
+// the signal is or however long it lasts, and the floor does not rise. Without it the floor rises as before,
+// so a true rise of the noise is learned.
+// retune() keeps a floor for each channel the caller names, for FLOOR_AGE_MS.
 class Level {
 public:
     Level(double margin_db, double block_ms = 100, double hang_ms = 300, double settle_ms = 1000)
@@ -437,9 +580,11 @@ public:
             frozen_ = freeze;
             if (!freeze) resume_at_ = now + 250;
             run_.clear();
+            forget_shape();
         }
         if (local_tx_ == active) return;
         local_tx_ = active;
+        buf_.clear();
         acc_ = 0;
         count_ = zeros_ = muted_run_ = 0;
     }
@@ -447,6 +592,7 @@ public:
     void push(const int16_t* x, size_t n, double t_end) {
         if (!on_ || local_tx_) return;
         for (size_t i = 0; i < n; ++i) {
+            buf_.push_back(x[i]);
             acc_ += double(x[i]) * x[i];
             if (std::abs(int(x[i])) < 2) ++zeros_;
             if (++count_ < block_) continue;
@@ -462,17 +608,93 @@ public:
             if (muted) {
                 // A muted span (our key) starts the run over; a lone block of quiet noise that only
                 // reads muted is skipped and the run goes on.
-                if (++muted_run_ >= MUTED_SPAN) run_.clear();
+                if (++muted_run_ >= MUTED_SPAN) {
+                    run_.clear();
+                    forget_shape();
+                }
+                buf_.clear();
                 continue;
             }
             muted_run_ = 0;
             // Use block start so queued audio and a block straddling recovery cannot seed the median.
-            if (!frozen_ && t - block_ / 8.0 >= resume_at_) learn(p);
+            if (!frozen_ && t - block_ / 8.0 >= std::max(resume_at_, skip_until_)) {
+                shape_.push(buf_.data(), buf_.size());
+                if (shape_.signal()) {
+                    signal_until_ = t + hang_ms_;
+                    keep_until_ = t + KEEP_MS;
+                }
+                learn(p, t);
+            }
+            buf_.clear();
             last_p_ = p;
             if (floor_ > 0 && p > floor_ * margin_) busy_until_ = t + hang_ms_;
         }
     }
+    // The radio is on another channel or mode from `now`. Audio within `lag_ms` may be the old one's: nothing
+    // is learned from it. `name` (any stable key of the channel, "" when not known): the floor of the channel
+    // left is kept, and a channel heard within FLOOR_AGE_MS gets its own back.
+    void retune(const std::string& name, double now, double lag_ms) {
+        if (!name.empty() && name != channel_) {
+            if (floor_ > 0 && !channel_.empty()) floors_[channel_] = {floor_, now};
+            const auto it = floors_.find(name);
+            if (it != floors_.end() && now - it->second.second < FLOOR_AGE_MS) floor_ = it->second.first;
+            channel_ = name;
+        }
+        run_.clear();
+        forget_shape();
+        skip_until_ = now + lag_ms;
+    }
+    // The level alone: a block over the floor by the margin, now or within hang_ms. It ends hang_ms after
+    // the traffic. For a transmission inside a handshake or a link, which listen before transmit does not hold.
     bool busy(double now) const { return on_ && now < busy_until_; }
+    // SignalShape's verdict, now or within hang_ms.
+    bool signal(double now) const { return on_ && now < signal_until_; }
+    // What makes a signal read busy, in words for the operator ("" for the level alone).
+    std::string signal_text(double now) const {
+        if (!signal(now)) return "";
+        if (!shape_.tone()) return "a steady signal";
+        char b[48];
+        std::snprintf(b, sizeof b, "a steady tone at %.0f Hz", shape_.tone_hz());
+        return b;
+    }
+
+    // The channel, for the transmit decision (occupied()) and for the display (report()): one function.
+    // unknown is never clear; why says so: tx (ours, and the 250 ms after LOCAL-TX or a frame of ours),
+    // off (margin 0), no-audio (no block that is not muted in the last hang_ms), no-floor (the floor has not
+    // yet had settle_ms of blocks, or the channel has just changed).
+    struct Channel {
+        enum Heard { clear, busy, unknown } heard;
+        const char* why;
+        bool level_known = false;  // sound heard and a floor learned: the level over it means something
+    };
+    Channel state(double now, bool transmitting, bool receiving) const {
+        if (transmitting || local_tx_ || frozen_ || now < resume_at_) return {Channel::unknown, "tx"};
+        bool heard = false;
+        for (auto b = hist_.rbegin(); b != hist_.rend() && !heard && now - b->t < hang_ms_; ++b) heard = !b->muted;
+        if (!on_) return receiving ? Channel{Channel::busy, ""} : Channel{Channel::unknown, "off"};
+        const char* why = !heard ? "no-audio" : learned_ < settle_ || now < skip_until_ ? "no-floor" : nullptr;
+        if (receiving || signal(now)) return {Channel::busy, "", !why};
+        if (why) return {Channel::unknown, why};
+        return {busy(now) ? Channel::busy : Channel::clear, "", true};
+    }
+    // A transmission of our own wish must wait: anything but a channel read clear. Our own transmitter is the
+    // controller's matter, and margin 0 is the operator's choice to listen to nothing.
+    bool occupied(double now) const {
+        if (!on_) return false;
+        if (busy(now) || signal(now)) return true;
+        const auto s = state(now, false, false);
+        return s.heard == Channel::unknown && std::strcmp(s.why, "tx") != 0;
+    }
+    // "chan=clear|busy over=DB", or "chan=" and the reason it is not known.
+    std::string report(double now, bool transmitting, bool receiving) const {
+        const auto s = state(now, transmitting, receiving);
+        if (s.heard == Channel::unknown) return std::string("chan=") + s.why;
+        const char* word = s.heard == Channel::busy ? "busy" : "clear";
+        if (!s.level_known) return std::string("chan=") + word;
+        char b[48];
+        std::snprintf(b, sizeof b, "chan=%s over=%.1f", word, last_db() - floor_db());
+        return b;
+    }
     // A HOLD can arrive just as the far station keys. Require a whole detector
     // block received since the request before trusting a quiet reading.
     bool observed_since(double t) const {
@@ -483,8 +705,9 @@ public:
 
     std::string readings() const {
         char b[128];
-        std::snprintf(b, sizeof b, "level=%.1f floor=%.1f over=%.1f busy_db=%.1f",
-                      last_db(), floor_db(), last_db() - floor_db(), 10 * std::log10(margin_));
+        std::snprintf(b, sizeof b, "level=%.1f floor=%.1f over=%.1f busy_db=%.1f peak=%.1f kurt=%.2f",
+                      last_db(), floor_db(), last_db() - floor_db(), 10 * std::log10(margin_), shape_.peak(),
+                      shape_.kurtosis());
         return b;
     }
 
@@ -512,7 +735,13 @@ public:
     }
 
 private:
-    void learn(double p) {
+    void forget_shape() {
+        shape_.reset();
+        signal_until_ = keep_until_ = -1e18;
+    }
+
+    void learn(double p, double t) {
+        ++learned_;
         run_.push_back(p);
         if (run_.size() > settle_) run_.pop_front();
         double low = 0;
@@ -523,7 +752,7 @@ private:
         }
         if (floor_ <= 0) floor_ = p;  // the first block heard
         else if (low > 0 && low < floor_) floor_ = low;
-        else floor_ *= std::pow(10.0, 0.05 * block_ / 8000.0);  // +0.5 dB/s
+        else if (t >= keep_until_) floor_ *= std::pow(10.0, 0.05 * block_ / 8000.0);  // +0.5 dB/s
     }
 
     struct Block {
@@ -532,13 +761,20 @@ private:
     };
     static constexpr size_t HIST_BLOCKS = 300;
     static constexpr size_t MUTED_SPAN = 3;  // muted blocks in a row that start the run over
+    static constexpr double KEEP_MS = 3000;        // after a signal: a pause in voice, a fade
+    static constexpr double FLOOR_AGE_MS = 600000;  // a channel's floor is believed this long
     double margin_;
     bool on_;
     bool local_tx_ = false, frozen_ = false;
     double resume_at_ = -1e18;
     size_t block_, count_ = 0, zeros_ = 0;
     double hang_ms_;
-    size_t settle_, muted_run_ = 0;
+    size_t settle_, muted_run_ = 0, learned_ = 0;
+    SignalShape shape_;
+    std::vector<int16_t> buf_;  // the block being collected
+    double signal_until_ = -1e18, keep_until_ = -1e18, skip_until_ = -1e18;
+    std::string channel_;
+    std::map<std::string, std::pair<double, double>> floors_;  // channel: floor, when left
     std::deque<double> run_;  // the last settle_ blocks' power, none skipped between them
     std::deque<Block> hist_;  // every block of the last HIST_BLOCKS, for span()
     double acc_ = 0, floor_ = 0, last_p_ = 0, busy_until_ = -1e18;
@@ -867,6 +1103,7 @@ public:
     const std::map<std::string, Link>& links() const { return links_; }
     bool linked(const std::string& a) const { return links_.count(a) > 0; }
     bool transmitting() const { return tx_out_; }
+    bool receiving() const { return !frame_.empty(); }  // words of a frame not yet ended
     bool held() const { return held_; }
     bool hold_asked() const { return hold_asked_; }
 
@@ -1067,11 +1304,28 @@ public:
     // that reports it has a frame end on the audio's time (FEED_STALL_MS); one that never does, on the clock.
     void heard(double t) { heard_ = std::max(heard_, t); }
 
-    // The level detector's verdict.
-    void set_busy(bool busy, double now) {
+    // The detector's verdict (Level::occupied). `level`: the level alone (Level::busy), which is what holds a
+    // channel change reply and, while a link is up, the station's modem: those are turns inside an exchange,
+    // not the start of one (A.5.4.7), and must not be late. Not given: the same as `busy`.
+    void set_busy(bool busy, double now, std::optional<bool> level = std::nullopt) {
         level_busy_ = busy;
+        level_fast_ = level.value_or(busy);
         if (busy) last_busy_ = now;
     }
+
+    // An operator's order, given by a person, for ONE call: no listening before it (A.5.4.7.3, emergency use).
+    // The call and its retry, to `peer`; it ends with that call (linked, failed, released, not keyed) and with
+    // the program. It passes the listen only: not our own transmitter, not a hold, not the station's gates. A
+    // second order replaces the first. A call to `peer` already waiting takes the order.
+    void link_override(const std::string& peer, double now, const std::string& amd = "", double scan_ms = 0) {
+        override_for_ = peer;
+        link(peer, now, amd, scan_ms);
+        for (const auto& r : requests_)
+            if (r.peer == peer) return;
+        if (override_for_ == peer) override_for_.clear();  // linked already, or refused
+    }
+    void withdraw_override() { override_for_.clear(); }
+    const std::string& override_peer() const { return override_for_; }
 
     // Our transmission has left the air at `t_end`. `played`: t_end is the player's start plus the
     // frame's length, at or before the audio's end, not the key's end (docs/ale-link.md, "The reply's
@@ -1238,6 +1492,14 @@ public:
         }
         switch (hs_) {
             case Hs::LBT: {
+                if (overridden()) {
+                    if (!held_ && now >= lbt_not_before_) {
+                        if (diagnostic) diagnostic("operator's order: call to " + hs_peer_ +
+                                                   " without listen before transmit", true);
+                        send_call(now);
+                    }
+                    break;
+                }
                 // The listening a channel change or our station's other transmitter starts again is not a busy channel: with nothing heard on
                 // the new channel it does not use up busy_max_ms. Bounded, for a dial that keeps changing.
                 const bool listening = !busy(now) && last_busy_ < listen_from_ &&
@@ -1284,7 +1546,7 @@ public:
         // Observe a busy offer before the quiet-time guard masks it. Include
         // the final quiet interval in the time spent waiting to hand it off.
         if (diagnostic && tx_ && !tx_->deferred_since && now >= tx_->not_before &&
-            (hs_ == Hs::CHANNEL_TX || hs_ == Hs::CHANNEL_REPLY_TX) && busy(now)) {
+            (hs_ == Hs::CHANNEL_TX || hs_ == Hs::CHANNEL_REPLY_TX) && turn_busy()) {
             tx_->deferred_since = now;
             char b[160];
             std::snprintf(b, sizeof b, "tx deferred state=%s level_busy=%d frame=%d tx_out=%d held=%d",
@@ -1298,7 +1560,7 @@ public:
         }
         if (hs_ == Hs::CHANNEL_TX && now < quiet_since() + cfg_.twt_ms) return std::nullopt;
         if ((hs_ == Hs::CHANNEL_TX || hs_ == Hs::CHANNEL_REPLY_TX) &&
-            (busy(now) || now >= deadline_)) return std::nullopt;
+            (turn_busy() || now >= deadline_)) return std::nullopt;
         end_deferral("keyed", now);
         auto w = std::move(tx_->words);
         tx_.reset();
@@ -1351,13 +1613,21 @@ private:
     };
 
     bool busy(double) const { return level_busy_ || !frame_.empty() || tx_out_ || held_; }
+    // What holds the transmission of a channel change: a reply is a turn, an offer is ours to start.
+    bool turn_busy() const {
+        return (hs_ == Hs::CHANNEL_REPLY_TX ? level_fast_ : level_busy_) || !frame_.empty() || tx_out_ || held_;
+    }
+    bool overridden() const { return hs_caller_ && !override_for_.empty() && override_for_ == hs_peer_; }
+    void override_done(const std::string& peer) {
+        if (peer == override_for_) override_for_.clear();
+    }
     // Where the listening before a transmission of our own wish counts from.
     double quiet_since() const { return std::max(last_busy_, listen_from_); }
 
     void try_grant(double now) {
         if (!hold_asked_ || held_ || tx_out_) return;
         if (hs_ != Hs::NONE && hs_ != Hs::LBT) return;
-        if (level_busy_ || !frame_.empty()) return;  // someone is on the air
+        if ((links_.empty() ? level_busy_ : level_fast_) || !frame_.empty()) return;  // someone is on the air
         hold_asked_ = false;
         held_ = true;
         last_busy_ = std::max(last_busy_, now);
@@ -1431,15 +1701,18 @@ private:
     }
 
     void fail(const std::string& peer, const std::string& why, double now) {
+        override_done(peer);
         push({Event::FAILED, peer, why, false, {}, {}, now});
     }
 
     void emit_linked(const std::string& p, double now) {
+        override_done(p);
         const Link& l = links_[p];
         push({Event::LINKED, p, l.caller ? "caller" : "called", l.caller, l.rx, l.tx, now});
     }
 
     void drop_request(const std::string& p) {
+        override_done(p);
         for (auto it = requests_.begin(); it != requests_.end();)
             it = it->peer == p ? requests_.erase(it) : std::next(it);
     }
@@ -2032,7 +2305,8 @@ private:
         return seed_;
     }
     double last_busy_;
-    bool level_busy_ = false;
+    bool level_busy_ = false, level_fast_ = false;
+    std::string override_for_;  // the operator's order: the peer of the one call that does not listen
     std::optional<TxFrame> tx_;
     bool tx_out_ = false;
     bool held_ = false, hold_asked_ = false;  // the station's modem holds the radio, or asks to

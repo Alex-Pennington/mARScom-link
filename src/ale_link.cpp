@@ -22,6 +22,13 @@
 //   LINK ADDR [SCAN MS] [AMD TEXT]  ask for a link to ADDR; SCAN: ADDR may be scanning, so the call
 //                         opens with a scanning call MS long (Tsc, MIL-STD-188-141B A.5.5.3.1; at most
 //                         Ts max, 50 s) and waits Twr + Tt for the response; AMD: a message in the call
+//   LINK-OVERRIDE ADDR [SCAN MS] [AMD TEXT]  an operator's order for ONE call: no listen before transmit
+//                         (MIL-STD-188-141B A.5.4.7.3, emergency use). The call and its retry only. For a
+//                         person's order, never automatic. Every other gate stays (the frame is keyed as any
+//                         other). It ends with that call, and when this client goes. STATUS shows
+//                         override=operator:ADDR while it stands.
+//   DIAL-CHANGED [KEY]    the radio's dial or mode changed; KEY names the new channel, and its noise floor is
+//                         kept under that name
 //   RELEASE ADDR          end the link to ADDR (a TWAS frame)
 //   ACTIVITY ADDR [MS]    traffic with ADDR: restart Twa, optionally with a longer preset
 //   SPECTRUM ON|OFF       subscribe to this channel’s audio spectrum on this connection
@@ -326,6 +333,7 @@ int main(int argc, char** argv) {
         else logf("%s", line.c_str());
     };
     double hold_start = 0;
+    int override_client = -1;  // whose operator's order stands
 
     logf("self %s, control %s, audio %u Hz, peak %.0f; Twr %.1f ms, Twt %.0f ms, Twa %.0f ms, %u tries, LQA %s, "
          "word phase %s, busy at %.1f dB over the floor",
@@ -429,6 +437,16 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case al::Event::FAILED:
+                    // Say what holds the channel: a steady signal or a local whistle would else read as traffic for
+                    // ever with no word of why. The text still starts "channel busy".
+                    if (e.text == "channel busy") {
+                        const double at = mono_ms();
+                        const auto heard = level.state(at, false, false);
+                        if (const auto what = level.signal_text(at); !what.empty()) e.text += ": " + what;
+                        else if (heard.heard == al::Level::Channel::unknown && std::strcmp(heard.why, "tx") != 0)
+                            e.text += std::string(": not heard (") + heard.why + ")";
+                    }
+                    [[fallthrough]];
                 case al::Event::UNLINKED:
                 case al::Event::SILENT:
                 case al::Event::AMD:
@@ -508,13 +526,19 @@ int main(int argc, char** argv) {
             std::string links;
             for (auto& [p, l] : ctl.links()) links += (links.empty() ? "" : ",") + p + (l.caller ? "(caller)" : "(called)");
             c.out += "STATUS " + std::string(al::Controller::hs_name(ctl.state())) + " links=" +
-                     (links.empty() ? "-" : links) + (ctl.held() ? " held" : ctl.hold_asked() ? " hold-asked" : "") +
+                     (links.empty() ? "-" : links) + " " + level.report(now,
+                         ctl.transmitting() || ctl.held() || std::any_of(clients.begin(), clients.end(),
+                             [](const auto& item) { return item.second.local_tx; }),
+                         ctl.receiving()) +
+                     (ctl.override_peer().empty() ? "" : " override=operator:" + ctl.override_peer()) +
+                     (ctl.held() ? " held" : ctl.hold_asked() ? " hold-asked" : "") +
                      (ctl.hold_asked() ? std::string(" wait=") +
                          (ctl.transmitting() ? "tx" : !level.observed_since(hold_start) ? "audio" :
-                          level.busy(now) ? "busy" : "frame-or-handshake") : "") + "\n";
+                          level.occupied(now) ? "busy" : "frame-or-handshake") : "") + "\n";
             return;
         }
         if (verb == "DIAL-CHANGED") {
+            level.retune(addr, now, al::FEED_STALL_MS);
             ctl.dial_changed(now);
             return;
         }
@@ -582,7 +606,8 @@ int main(int argc, char** argv) {
             c.out += "ERROR bad address '" + addr + "'\n";
             return;
         }
-        if (verb == "LINK" || verb == "POLL") {
+        const bool ordered = verb == "LINK-OVERRIDE";
+        if (verb == "LINK" || verb == "POLL" || ordered) {
             std::string rest, amd;
             double scan_ms = 0;
             is >> rest;
@@ -625,6 +650,17 @@ int main(int argc, char** argv) {
                 }
             } else if (!rest.empty()) {
                 c.out += "ERROR LINK expects SCAN, AMD or AQC\n";
+                return;
+            }
+            if (ordered) {
+                if (resource) {
+                    c.out += "ERROR LINK-OVERRIDE expects SCAN or AMD\n";
+                    return;
+                }
+                logf("operator's order: LINK-OVERRIDE %s: this one call goes without listen before transmit; channel %s",
+                     addr.c_str(), level.report(now, ctl.transmitting(), ctl.receiving()).c_str());
+                override_client = c.fd;
+                ctl.link_override(addr, now, amd, scan_ms);
                 return;
             }
             if (many) {
@@ -728,7 +764,8 @@ int main(int argc, char** argv) {
             // and they are still the frame's (docs/ale-link.md, "The protocol as built", "A frame's end").
             if (!d8.empty()) ctl.heard(now);
         }
-        ctl.set_busy(level.busy(now) || (ctl.hold_asked() && !level.observed_since(hold_start)), now);
+        const bool unheard = ctl.hold_asked() && !level.observed_since(hold_start);
+        ctl.set_busy(level.occupied(now) || unheard, now, level.busy(now) || unheard);
 
         // Control clients.
         if (pf[2].revents & POLLIN) {
@@ -860,6 +897,11 @@ int main(int argc, char** argv) {
                 unsubscribe(it->first);
                 close(it->first);
                 logf("control client gone");
+                if (it->first == override_client) {
+                    if (!ctl.override_peer().empty()) logf("operator's order withdrawn: its client is gone");
+                    ctl.withdraw_override();
+                    override_client = -1;
+                }
                 if (holders.erase(it->first) && holders.empty()) {
                     logf("hold ended: its client is gone");
                     ctl.unhold(mono_ms());

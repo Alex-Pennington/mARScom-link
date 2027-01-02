@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Listen before transmit (MIL-STD-188-141B A.5.4.7) with made signals, no recording: the channel detector
+// (Level) and the operator's override, in virtual time. Also builds against the detector of before (occupied()
+// and link_override() are then busy() and link()), where the checks it was written for fail.
+//
+//   ale_busy_test            all checks
+//   ale_busy_test --table    only the probability and false alarm figures, printed
+
+#include "ale_link.h"
+
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace al = gale::alelink;
+
+static int failures = 0;
+#define CHECK(cond, ...)                                                   \
+    do {                                                                   \
+        if (!(cond)) {                                                     \
+            ++failures;                                                    \
+            std::printf("  FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
+            std::printf(__VA_ARGS__);                                      \
+            std::printf("\n");                                             \
+        }                                                                  \
+    } while (0)
+
+namespace {
+
+constexpr double FS = 8000, NOISE = 300;  // noise RMS, white: 4 kHz; SNR figures are in 3 kHz
+const double PI = std::acos(-1.0);
+
+// The detector's decision, and the older one's.
+template <class L>
+auto occupied(const L& l, double t, int) -> decltype(l.occupied(t)) { return l.occupied(t); }
+template <class L>
+bool occupied(const L& l, double t, long) { return l.busy(t); }
+template <class C>
+auto order(C& c, const std::string& p, double t, int) -> decltype(c.link_override(p, t), void()) { c.link_override(p, t); }
+template <class C>
+void order(C& c, const std::string& p, double t, long) { c.link(p, t); }
+template <class C>
+auto withdraw(C& c, int) -> decltype(c.withdraw_override(), void()) { c.withdraw_override(); }
+template <class C>
+void withdraw(C&, long) {}
+
+enum class Kind { none, carrier, fsk, ale, psk110, psk1200, voice };
+const char* name(Kind k) {
+    static const char* n[] = {"noise", "carrier", "FSK", "ALE", "2400 Bd PSK", "1200 Bd PSK", "voice-like"};
+    return n[int(k)];
+}
+
+// A made signal of unit power (voice: over its sounding parts), one sample at a time.
+struct Source {
+    Kind kind;
+    std::mt19937 rng;
+    std::uniform_real_distribution<double> u{0, 1};
+    std::normal_distribution<double> g{0, 1};
+    size_t n = 0, left = 0;
+    double phase = 0, f = 1500, f0 = 140, formant1 = 500, formant2 = 1500, amp = 1;
+    bool silent = false, unvoiced = false;
+    std::vector<double> pulse;
+    std::vector<std::pair<double, double>> symbols;  // I, Q of the last symbols in the pulse
+    double sym_at = 0;
+
+    Source(Kind k, unsigned seed) : kind(k), rng(seed), symbols(12, {0, 0}) {}
+
+    // A root-raised-cosine pulse at symbol time x (in symbols), roll-off b.
+    static double rrc(double x, double b) {
+        if (std::fabs(x) < 1e-9) return 1 - b + 4 * b / PI;
+        if (std::fabs(std::fabs(x) - 1 / (4 * b)) < 1e-9)
+            return b / std::sqrt(2.0) * ((1 + 2 / PI) * std::sin(PI / (4 * b)) + (1 - 2 / PI) * std::cos(PI / (4 * b)));
+        return (std::sin(PI * x * (1 - b)) + 4 * b * x * std::cos(PI * x * (1 + b))) /
+               (PI * x * (1 - 16 * b * b * x * x));
+    }
+
+    // 8-PSK at `baud` on 1800 Hz.
+    double psk(double baud) {
+        sym_at += baud / FS;
+        while (sym_at >= 1) {
+            sym_at -= 1;
+            symbols.erase(symbols.begin());
+            const double a = std::floor(u(rng) * 8) * PI / 4;
+            symbols.push_back({std::cos(a), std::sin(a)});
+        }
+        double i = 0, q = 0;
+        for (size_t k = 0; k < symbols.size(); ++k) {
+            const double p = rrc(double(symbols.size() / 2) - double(k) - 1 + sym_at, 0.25);
+            i += symbols[k].first * p;
+            q += symbols[k].second * p;
+        }
+        const double w = 2 * PI * 1800 * double(n) / FS;
+        return std::sqrt(2.0) * (i * std::cos(w) - q * std::sin(w)) / 1.0;
+    }
+
+    double next() {
+        ++n;
+        double v = 0;
+        switch (kind) {
+            case Kind::none: return 0;
+            case Kind::carrier: return std::sqrt(2.0) * std::sin(2 * PI * 1500 * double(n) / FS);
+            case Kind::fsk:
+                if (left == 0) {
+                    left = size_t(FS / 75);
+                    f = u(rng) < 0.5 ? 1575 : 2425;
+                }
+                break;
+            case Kind::ale:
+                if (left == 0) {
+                    left = 64;
+                    f = 750 + 250 * std::floor(u(rng) * 8);
+                }
+                break;
+            case Kind::psk110: return psk(2400);
+            case Kind::psk1200: return psk(1200);
+            case Kind::voice:
+                // Syllables of voiced harmonics and unvoiced noise, word gaps and sentence pauses.
+                if (left == 0) {
+                    silent = !silent && u(rng) < 0.25;
+                    left = size_t(FS * (silent ? 0.1 + 0.4 * u(rng) : 0.12 + 0.18 * u(rng)));
+                    unvoiced = u(rng) < 0.2;
+                    f0 = 100 + 80 * u(rng);
+                    formant1 = 300 + 500 * u(rng);
+                    formant2 = 900 + 1300 * u(rng);
+                    amp = std::pow(10.0, (-6 + 9 * u(rng)) / 20);
+                }
+                --left;
+                if (silent) return 0;
+                if (unvoiced) return amp * 0.7 * g(rng);
+                phase += 2 * PI * f0 / FS;
+                for (int k = 2; k * f0 < 3000; ++k) {
+                    const double h = std::exp(-std::pow((k * f0 - formant1) / 200, 2)) +
+                                     0.6 * std::exp(-std::pow((k * f0 - formant2) / 300, 2)) + 0.05;
+                    v += h * std::sin(k * phase + k * k);
+                }
+                return amp * v * 1.1;
+        }
+        --left;
+        phase += 2 * PI * f / FS;
+        return std::sqrt(2.0) * std::sin(phase);
+    }
+};
+
+// One detector fed with noise of NOISE*noise_gain and a signal at `snr` dB in 3 kHz.
+struct Air {
+    al::Level level{4.0};
+    std::mt19937 rng;
+    std::normal_distribution<double> g{0, NOISE};
+    double t = 0;
+    size_t total = 0, busy_steps = 0;
+    explicit Air(unsigned seed) : rng(seed) {}
+    // `each` is called after every 10 ms.
+    template <class F>
+    void run(double ms, Source* s, double snr, double noise_gain, F each) {
+        const double a = s ? NOISE * std::sqrt(3000.0 / 4000.0) * std::pow(10.0, snr / 20) : 0;
+        for (double end = t + ms; t < end - 1e-9;) {
+            int16_t x[80];
+            for (auto& v : x)
+                v = int16_t(std::clamp(g(rng) * noise_gain + (s ? a * s->next() : 0), -32768.0, 32767.0));
+            t += 10;
+            level.push(x, 80, t);
+            each();
+        }
+    }
+    // The share of the time the channel reads busy.
+    double busy_share(double ms, Source* s, double snr, double noise_gain = 1) {
+        size_t n = 0, b = 0;
+        run(ms, s, snr, noise_gain, [&] {
+            ++n;
+            b += occupied(level, t, 0);
+        });
+        return n ? double(b) / double(n) : 0;
+    }
+};
+
+// Table A-I: the share of 2 s dwells that read busy.
+double detection(Kind k, double snr, int dwells) {
+    Air air(unsigned(100 + int(k) * 10 + int(snr)));
+    Source s(k, 7);
+    int hit = 0;
+    for (int i = 0; i < dwells; ++i) {
+        air.run(6000, nullptr, 0, 1, [] {});
+        bool seen = false;
+        air.run(2000, &s, snr, 1, [&] { seen = seen || occupied(air.level, air.t, 0); });
+        hit += seen;
+    }
+    return double(hit) / dwells;
+}
+
+void table(bool check) {
+    std::printf("table A-I (2 s dwell, AWGN, SNR in 3 kHz):\n");
+    const struct {
+        Kind k;
+        double snr, need;
+    } rows[] = {{Kind::ale, 0, .80},    {Kind::ale, 6, .99},     {Kind::voice, 6, .80},   {Kind::voice, 9, .99},
+                {Kind::psk110, 0, .80}, {Kind::psk110, 6, .99},  {Kind::psk1200, 0, .80}, {Kind::psk1200, 6, .99}};
+    for (const auto& r : rows) {
+        const double p = detection(r.k, r.snr, 200);
+        std::printf("  %-12s %2.0f dB: %.3f (required %.2f)\n", name(r.k), r.snr, p, r.need);
+        if (check) CHECK(p >= r.need, "%s at %.0f dB: %.3f", name(r.k), r.snr, p);
+    }
+    Air air(3);
+    air.run(3000, nullptr, 0, 1, [] {});
+    const double fa = air.busy_share(1800000, nullptr, 0);
+    std::printf("  false alarm, noise alone, 30 min: %.4f of the time (at most 0.01)\n", fa);
+    if (check) CHECK(fa <= 0.01, "false busy %.4f", fa);
+}
+
+const Kind SIGNALS[] = {Kind::carrier, Kind::fsk, Kind::ale, Kind::psk110, Kind::psk1200, Kind::voice};
+
+void steady() {
+    std::printf("a steady signal stays busy:\n");
+    for (Kind k : SIGNALS)
+        for (double snr : {3.0, 10.0, 20.0}) {
+            Air air(11);
+            Source s(k, 5);
+            air.run(30000, nullptr, 0, 1, [] {});
+            air.run(3000, &s, snr, 1, [] {});
+            const double share = air.busy_share(200000, &s, snr);
+            CHECK(share > 0.99, "%s at %.0f dB reads busy %.3f of 200 s", name(k), snr, share);
+        }
+}
+
+void at_the_start() {
+    std::printf("a signal there at the start, or directly after a retune:\n");
+    for (Kind k : SIGNALS)
+        for (double snr : {6.0, 20.0}) {
+            Air air(12);
+            Source s(k, 5);
+            air.run(1500, &s, snr, 1, [] {});
+            const double share = air.busy_share(60000, &s, snr);
+            CHECK(share > 0.99, "%s at %.0f dB, there at the start: busy %.3f", name(k), snr, share);
+        }
+}
+
+void noise_and_end() {
+    std::printf("a true rise of the noise is learned, and a signal that ends leaves the channel clear:\n");
+    for (double step : {3.0, 10.0, 20.0}) {
+        Air air(13);
+        air.run(30000, nullptr, 0, 1, [] {});
+        const double gain = std::pow(10.0, step / 20);
+        air.run(2 * step * 1000 + 3000, nullptr, 0, gain, [] {});
+        const double share = air.busy_share(60000, nullptr, 0, gain);
+        CHECK(share < 0.01, "noise %.0f dB up: busy %.3f after the floor has had time", step, share);
+    }
+    for (Kind k : SIGNALS) {
+        Air air(14);
+        Source s(k, 5);
+        air.run(10000, nullptr, 0, 1, [] {});
+        air.run(60000, &s, 10, 1, [] {});
+        air.run(1500, nullptr, 0, 1, [] {});
+        const double share = air.busy_share(10000, nullptr, 0);
+        CHECK(share < 0.01, "after %s ends: busy %.3f from 1.5 s on", name(k), share);
+        CHECK(!air.level.busy(air.t), "the level clears");
+    }
+}
+
+void unknown_is_not_clear() {
+    std::printf("a channel not heard is not clear:\n");
+    al::Level level{4.0};
+    CHECK(occupied(level, 0, 0), "before any audio");
+    Air air(15);
+    air.run(300, nullptr, 0, 1, [] {});
+    CHECK(occupied(air.level, air.t, 0), "before the floor is learned");
+    air.run(5000, nullptr, 0, 1, [] {});
+    CHECK(!occupied(air.level, air.t, 0), "clear after 5 s of noise");
+    CHECK(occupied(air.level, air.t + 2000, 0), "the feed has stopped");
+}
+
+// A controller whose detector hears `snr` of a 2400 Bd PSK (none below -100), and no far station.
+struct Call {
+    al::Controller ctl;
+    Air air{21};
+    Source s{Kind::psk110, 9};
+    double snr = -200;
+    std::vector<double> keyed;
+    std::vector<std::string> failed;
+    static al::Config cfg() {
+        al::Config c;
+        c.self = "TSA";
+        c.busy_max_ms = 10000;
+        c.retry_jitter_ms = 0;
+        return c;
+    }
+    Call() : ctl(cfg()) {}
+    void run(double ms) {
+        double tx_end = -1;
+        air.run(ms, snr > -100 ? &s : nullptr, snr, 1, [&] {
+            ctl.set_busy(occupied(air.level, air.t, 0), air.t);
+            ctl.tick(air.t);
+            if (auto w = ctl.take_tx(air.t)) {
+                keyed.push_back(air.t);
+                tx_end = air.t + 10;
+            }
+            if (tx_end >= 0 && air.t >= tx_end) {
+                ctl.on_tx_done(air.t);
+                tx_end = -1;
+            }
+            for (auto& e : ctl.take_events())
+                if (e.kind == al::Event::FAILED) failed.push_back(e.text);
+        });
+    }
+    void busy_channel() {
+        run(8000);
+        snr = 10;
+        run(40000);  // longer than the floor of before took to follow it
+    }
+};
+
+void override_one_call() {
+    std::printf("the operator's order, for one call:\n");
+    {
+        Call c;
+        c.busy_channel();
+        c.ctl.link("TSB", c.air.t);
+        c.run(15000);
+        CHECK(c.keyed.empty() && c.failed.size() == 1, "a plain call waits and fails (%zu keyed)", c.keyed.size());
+        const double t0 = c.air.t;
+        order(c.ctl, "TSB", c.air.t, 0);
+        c.run(15000);
+        CHECK(c.keyed.size() == 2, "the ordered call and its retry key (%zu)", c.keyed.size());
+        CHECK(!c.keyed.empty() && c.keyed[0] - t0 < 100, "with no listening first");
+        CHECK(c.failed.size() == 2 && c.failed.back().rfind("no response", 0) == 0, "and ends with no response");
+        // What a round does after no answer: a plain call, here or on the next channel. It listens.
+        const size_t before = c.keyed.size();
+        c.ctl.link("TSB", c.air.t);
+        c.run(15000);
+        CHECK(c.keyed.size() == before, "the next call listens: the order ended with its call");
+        CHECK(c.failed.size() == 3 && c.failed.back() == "channel busy", "and fails busy");
+    }
+    {
+        // Another peer's call is not ordered by it, and a release ends it.
+        Call c;
+        c.busy_channel();
+        order(c.ctl, "TSB", c.air.t, 0);
+        c.ctl.link("TSC", c.air.t);
+        c.run(40000);
+        CHECK(c.keyed.size() == 2, "only the ordered call keys (%zu)", c.keyed.size());
+    }
+    {
+        // A hold (our station's other transmitter) is not passed, and an order released while it waits is gone.
+        Call c;
+        c.run(8000);
+        c.ctl.hold(c.air.t);
+        order(c.ctl, "TSB", c.air.t, 0);
+        c.run(3000);
+        CHECK(c.keyed.empty(), "nothing keys over our own transmitter");
+        c.ctl.release("TSB", c.air.t);
+        c.ctl.unhold(c.air.t);
+        c.snr = 10;
+        c.run(3000);
+        c.ctl.link("TSB", c.air.t);
+        c.run(15000);
+        CHECK(c.keyed.empty(), "released: the next call listens (%zu keyed)", c.keyed.size());
+    }
+    {
+        // A frame the station's gates refuse (EMCON) ends it.
+        Call c;
+        c.busy_channel();
+        order(c.ctl, "TSB", c.air.t, 0);
+        c.air.run(100, &c.s, 10, 1, [&] { c.ctl.tick(c.air.t); });
+        CHECK(c.ctl.take_tx(c.air.t).has_value(), "the frame is handed over");
+        c.ctl.on_tx_failed(c.air.t, "EMCON");
+        c.ctl.link("TSB", c.air.t);
+        c.run(15000);
+        CHECK(c.keyed.empty(), "after EMCON the next call listens");
+    }
+    {
+        // Withdrawn (the client that gave it is gone): the call waiting listens.
+        Call c;
+        c.busy_channel();
+        c.ctl.hold(c.air.t);
+        order(c.ctl, "TSB", c.air.t, 0);
+        withdraw(c.ctl, 0);
+        c.ctl.unhold(c.air.t);
+        c.run(15000);
+        CHECK(c.keyed.empty(), "withdrawn: never keyed (%zu)", c.keyed.size());
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const bool only_table = argc > 1 && !std::strcmp(argv[1], "--table");
+    table(!only_table);
+    if (only_table) return 0;
+    steady();
+    at_the_start();
+    noise_and_end();
+    unknown_is_not_clear();
+    override_one_call();
+    if (failures) {
+        std::printf("%d check(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("all checks passed\n");
+    return 0;
+}
