@@ -1782,7 +1782,61 @@ static void test_collective_audio() {
     }
 }
 
+// --combine (ale_combine.h): a weak scanning call to TSB, heard by the combining receiver alone.
+// It is reported only while the station is idle, and starts nothing either way.
+static void test_combine() {
+    std::printf("combined words:\n");
+    const uint32_t to = al::address_words(ale::PreambleType::TO, "TSB").front();
+    double phase = 0;
+    std::vector<int16_t> call = al::modulate(std::vector<uint32_t>(32, to), 8000, AMP, phase);
+    call.insert(call.begin(), 8 * 8000, 0);  // over 16 word periods since a word of the handshake
+    const double sigma = std::sqrt(AMP * AMP / 2 / std::pow(10, -10 / 10.0) / 0.75);
+    std::mt19937 rng(1);
+    std::normal_distribution<double> noise(0, sigma);
+    for (auto& v : call) v = int16_t(std::clamp(std::lround(v + noise(rng)), -32768L, 32767L));
+
+    for (const bool linked : {false, true}) {
+        Sim* sim = nullptr;
+        if (linked) {
+            CHECK(handshake(10, 1, false, &sim).ok, "no link to hold");
+        } else {
+            sim = new Sim(config("TSA"), config("TSB"), 10, 1);
+            sim->run_until(3000);
+        }
+        Station& b = sim->b;
+        int heard = 0, reported = 0;
+        b.rx.set_combine({16}, [&](const ale::ALEWord& w, double, unsigned) {
+            ++heard;
+            if (b.ctl.idle()) ++reported;
+            CHECK(w.type == ale::PreambleType::TO, "type %d", int(w.type));
+        });
+        const size_t events = b.events.size();
+        double t = sim->t;
+        for (size_t off = 0; off + STEP <= call.size(); off += STEP) {
+            t += 10;
+            b.now = t;
+            b.rx.push(call.data() + off, STEP, t);
+            b.ctl.heard(t);
+            b.ctl.tick(t);
+            CHECK(!b.ctl.take_tx(t), "transmitted after a combined word");
+        }
+        for (auto& e : b.ctl.take_events()) b.events.push_back(e);
+        std::printf("  %s: %d heard, %d reported\n", linked ? "linked" : "idle", heard, reported);
+        CHECK(heard > 0, "the combining receiver missed the call");
+        CHECK(linked ? reported == 0 : reported > 0, "%d reported", reported);
+        CHECK(b.events.size() == events, "a new event");
+        CHECK(b.ctl.state() == al::Controller::Hs::NONE, "a handshake");
+        CHECK(!linked || b.ctl.linked("TSA"), "the link is gone");
+        delete sim;
+    }
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && !std::strcmp(argv[1], "--combine")) {
+        test_combine();
+        if (!failures) std::printf("all checks passed\n");
+        return failures != 0;
+    }
 
     if (argc > 1 && !std::strcmp(argv[1], "--aqc")) {
         test_aqc_handshake();

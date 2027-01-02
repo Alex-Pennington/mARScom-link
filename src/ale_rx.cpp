@@ -34,6 +34,8 @@ void usage() {
         "                 together (0..24, default 3; hard decoding never exceeds 6)\n"
         "  --soft         soft decisions: tone-power likelihoods, soft (Chase) Golay\n"
         "                 and a soft quality gate in place of the unanimous-vote gate\n"
+        "  --combine LIST receive only: also sum the last 4, 8 or 16 words (a list) and decode\n"
+        "                 the sum, for a weak repeated word; such a line has \"combined\":K\n"
         "output: one JSON object per decoded word, on stdout\n");
 }
 
@@ -123,6 +125,15 @@ void print_word(const ale::ALEWord& w, uint64_t sample, double offset_hz) {
     std::fflush(stdout);
 }
 
+void print_combined(const ale::ALEWord& w, uint64_t sample, double offset_hz, unsigned k) {
+    std::printf("{\"t\":%.3f,\"sample\":%" PRIu64 ",\"type\":\"%s\",\"chars\":\"%s\","
+                "\"word\":\"%06x\",\"offset_hz\":%.0f,\"fec\":%u,\"votes\":%u,\"combined\":%u}\n",
+                static_cast<double>(sample) / gale::AUDIO_RATE, sample,
+                ale::WordParser::word_type_name(w.type), gale::json_chars(w).c_str(), gale::word24(w),
+                offset_hz, w.fec_errors, w.unanimous_votes, k);
+    std::fflush(stdout);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -130,9 +141,16 @@ int main(int argc, char** argv) {
     const char* path = nullptr;
     std::vector<double> offsets = gale::default_offsets();
     unsigned max_fec = 3;
+    std::vector<unsigned> combine;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--raw")) raw = true;
         else if (!std::strcmp(argv[i], "--soft")) ale::ALEDecoder::set_soft_combining(true);
+        else if (!std::strcmp(argv[i], "--combine") && i + 1 < argc) {
+            if (!gale::parse_combine(argv[++i], combine)) {
+                std::fprintf(stderr, "ale-rx: --combine takes 4, 8, 16 or a list of them\n");
+                return 2;
+            }
+        }
         else if (!std::strcmp(argv[i], "--max-fec") && i + 1 < argc) {
             char* end = nullptr;
             long v = std::strtol(argv[++i], &end, 10);
@@ -168,6 +186,8 @@ int main(int argc, char** argv) {
     if (!raw && !open_wav(f, path, remaining)) return 1;
 
     gale::AleReceiver rx(offsets, max_fec, print_word, gale::AleReceiver::WordTime::DecodeWindowEnd);
+
+    if (!combine.empty()) rx.set_combine(combine, print_combined);
 
     int16_t buf[CHUNK];
     unsigned char bytes[CHUNK * 2];

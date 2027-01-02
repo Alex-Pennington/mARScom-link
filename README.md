@@ -28,6 +28,20 @@ python3 -IB tests/ale_rx_timing_test.py build/make_ale_wav build/ale-rx \
   --compare /path/to/prior/ale-rx
 ```
 
+## Combining repeated words
+
+`ale-rx`, `ale-multi` and `ale-link` take `--combine LIST` (4, 8, 16), off by default and receive
+only. A scanning call repeats one word; the receiver also sums the tone energies of the last K
+words, symbol by symbol, on every `--offsets` branch and decodes the sum. It reports TO, TIS and
+TWAS words that repeat, and only after the per-word receiver has decoded nothing for 16 word
+periods. The design is from
+[hermes-radio-daemon](https://github.com/Rhizomatica/hermes-radio-daemon/blob/441abfec0936fc012ad1ac9be6af4975e2fcfd17/docs/ALE-DESIGN.md)
+(sections 14.5 and 16); see [ale_combine.h](src/ale_combine.h).
+
+A JSON line from such a word has `"combined":K` and no signal measurements. `ale-link` only logs
+it, while idle: it never reaches the link controller, so it starts no handshake and marks no
+channel busy.
+
 ## Build and test offline
 
 Use Linux, CMake 3.20+, a C++20 compiler, Python 3.12 and the modem checkout beside this one. From the link repository run

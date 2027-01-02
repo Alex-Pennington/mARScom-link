@@ -45,6 +45,7 @@ void usage() {
         "                    hard decoding never exceeds 6)\n"
         "  --soft            soft decisions (as ale-rx --soft): tone-power likelihoods, soft\n"
         "                    (Chase) Golay and the soft quality gate\n"
+        "  --combine LIST    as ale-rx --combine: 4, 8, 16 or a list; lines have \"combined\":K\n"
         "  --anchor-in FILE  rsp2_stream.py --anchor-out JSON: UTC of input sample 0\n"
         "  --hold-secs S     rsp2_stream.py output hold, used until the anchor file exists\n"
         "                    (default 3)\n"
@@ -119,6 +120,7 @@ int main(int argc, char** argv) {
     unsigned max_fec = 3;
     std::vector<double> dials;
     const char* audio_dir = nullptr;
+    std::vector<unsigned> combine;
     TimeBase tb;
 
     for (int i = 1; i < argc; ++i) {
@@ -140,6 +142,12 @@ int main(int argc, char** argv) {
             max_fec = static_cast<unsigned>(v);
         }
         else if (!std::strcmp(a, "--soft")) ale::ALEDecoder::set_soft_combining(true);
+        else if (!std::strcmp(a, "--combine")) {
+            if (!gale::parse_combine(need(a), combine)) {
+                std::fprintf(stderr, "ale-multi: --combine takes 4, 8, 16 or a list of them\n");
+                return 2;
+            }
+        }
         else if (!std::strcmp(a, "--offsets")) {
             if (!gale::parse_offsets(need(a), offsets)) {
                 std::fprintf(stderr, "ale-multi: bad --offsets list\n");
@@ -191,6 +199,23 @@ int main(int argc, char** argv) {
                             dial, in_sample, ale::WordParser::word_type_name(word.type),
                             gale::json_chars(word).c_str(), gale::word24(word), off,
                             word.fec_errors, word.unanimous_votes, word.sinad_db);
+                std::fflush(stdout);
+            });
+        if (!combine.empty())
+            w.rx->set_combine(combine, [dial, ch, wp, rate, &tb](const ale::ALEWord& word, uint64_t s8, double off,
+                                                                 unsigned k) {
+                double in_sample = static_cast<double>(s8) * ch->decimation() - ch->delay_in();
+                if (in_sample < 0) in_sample = 0;
+                double unix_s = tb.t0 + in_sample / rate;
+                ++wp->words;
+                std::lock_guard<std::mutex> lk(out_mtx);
+                std::printf("{\"utc\":\"%s\",\"unix\":%.3f,\"time_from\":\"%s\",\"khz\":%.3f,"
+                            "\"in_sample\":%.0f,\"type\":\"%s\",\"chars\":\"%s\",\"word\":\"%06x\","
+                            "\"offset_hz\":%.0f,\"fec\":%u,\"votes\":%u,\"combined\":%u}\n",
+                            utc_string(unix_s).c_str(), unix_s, tb.from_anchor ? "anchor" : "clock",
+                            dial, in_sample, ale::WordParser::word_type_name(word.type),
+                            gale::json_chars(word).c_str(), gale::word24(word), off,
+                            word.fec_errors, word.unanimous_votes, k);
                 std::fflush(stdout);
             });
         std::fprintf(stderr, "ale-multi: %.3f kHz: decimate %u in %s, delay %.0f samples\n",

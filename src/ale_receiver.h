@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "ale_combine.h"
 #include "freq_shift.h"
 #include "Modem/ale2g_modem.h"
 #include "Word/ale_word.h"
@@ -59,6 +60,17 @@ public:
         }
     }
 
+    // A word the combining receiver (ale_combine.h) reports; `sample` as in WordCallback, the end
+    // of the decode window; k: words summed.
+    using CombinedCallback =
+        std::function<void(const ale::ALEWord&, uint64_t sample, double offset_hz, unsigned k)>;
+
+    // Run a combining receiver on every branch beside the per-word one. Before the first push.
+    void set_combine(const std::vector<unsigned>& ks, CombinedCallback cb) {
+        combined_cb_ = std::move(cb);
+        for (auto& b : branches_) b->combine = std::make_unique<Combiner>(ks);
+    }
+
     // openALE's stage-1 scan squelch on every branch (third_party/openALE Demodulator::set_scan_squelch_enabled):
     // a tonal block counts toward the 8-FSK detector only when its tone stands margin_db above the noise floor the
     // decoder learned from its own non-tonal blocks. margin_db < 0: off (openALE's default). It gates the stage-1
@@ -84,8 +96,13 @@ public:
         for (auto& b : branches_) {
             b->shift.process(audio, shifted_.data(), n);
             b->demod.push_samples(shifted_.data(), n);
+            if (b->combine)
+                b->combine->push(shifted_.data(), n, [&](const ale::ALEWord& w, uint64_t end, unsigned k) {
+                    combined_.push_back({w, end, b->offset_hz, k});
+                });
         }
         flush(pos_);
+        report_combined();
     }
 
     // Print every pending word (end of input).
@@ -119,6 +136,7 @@ private:
         double offset_hz;
         FreqShift shift;
         ale::ALE2GModem::Demodulator demod;
+        std::unique_ptr<Combiner> combine;
         explicit Branch(double off) : offset_hz(off), shift(-off, AUDIO_RATE) {}
     };
     struct Pending {
@@ -126,6 +144,12 @@ private:
         uint64_t sample;
         double offset_hz;
         uint64_t end;
+    };
+    struct Combined {
+        ale::ALEWord word;
+        uint64_t end;
+        double offset_hz;
+        unsigned k;
     };
     struct Quiet { uint64_t begin, end; };
     static constexpr uint64_t QUIET_SAMPLES = AUDIO_RATE / 10;
@@ -151,6 +175,20 @@ private:
                 quiet_begin_ = at + 1;
             }
         }
+    }
+
+    // After every branch has had the block, so the gate sees what any of them decoded.
+    void report_combined() {
+        uint64_t at = 0;
+        const bool heard = last_sync(at);
+        for (const auto& c : combined_)
+            if (gate_.pass(word24_of(c.word), c.end, heard, at))
+                combined_cb_(c.word, c.end > FreqShift::DELAY ? c.end - FreqShift::DELAY : 0, c.offset_hz, c.k);
+        combined_.clear();
+    }
+
+    static uint32_t word24_of(const ale::ALEWord& w) {
+        return (static_cast<uint32_t>(w.type) & 7u) << 21 | (w.raw_payload & 0x1FFFFFu);
     }
 
     static bool near_edge(uint64_t a, uint64_t b) {
@@ -284,6 +322,9 @@ private:
     std::vector<std::unique_ptr<Branch>> branches_;
     std::vector<Pending> pending_;
     std::vector<int16_t> shifted_;
+    CombinedCallback combined_cb_;
+    std::vector<Combined> combined_;
+    CombineGate gate_;
     uint64_t pos_ = 0;
     uint64_t last_activity_ = 0;
     bool any_activity_ = false;

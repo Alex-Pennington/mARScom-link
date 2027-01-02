@@ -60,6 +60,9 @@
 //   --amplitude N      transmit peak, s16 (default 9900: RMS 7000/32768 of full scale)
 //   --offsets LIST     frequency offsets to search, Hz (default 0)
 //   --soft             soft decisions in the decoder (ale-rx --soft)
+//   --combine LIST     also sum the last 4, 8 or 16 words (a list) to hear a weak repeated word
+//                      (ale_combine.h); such a word is only logged, while idle: never a call, a
+//                      handshake or a busy channel
 //   --max-fec N        Golay corrections allowed per word (default 3)
 //   --twr-ms MS        wait for reply (default 1306.7, 10 Tw)
 //   --tt-ms MS         tune time Tt a scanning call adds to its wait (Twrt; default 1045.3, 8 Tw)
@@ -161,7 +164,7 @@ std::optional<unsigned> aqc_resource(std::string_view text) {
 void usage() {
     std::fprintf(stderr,
                  "usage: ale-link --self ADDR [--control IPv4:PORT] [--rate 8000|48000] [--amplitude N]\n"
-                 "                [--channel-hz HZ] [--offsets LIST] [--soft] [--max-fec N] [--twr-ms MS] [--tt-ms MS] [--twt-ms MS]\n"
+                 "                [--channel-hz HZ] [--offsets LIST] [--soft] [--combine LIST] [--max-fec N] [--twr-ms MS] [--tt-ms MS] [--twt-ms MS]\n"
                  "                [--twa-ms MS] [--tries N] [--retry-jitter-ms MS] [--busy-max-ms MS]\n"
                  "                [--busy-db DB] [--out-latency-ms MS] [--no-lqa|--lqa-poll]\n"
                  "                [--ignore-allcall] [--ignore-anycall]\n"
@@ -212,6 +215,7 @@ int main(int argc, char** argv) {
     double amplitude = 9900, busy_db = 4, out_latency_ms = 30, tx_wait_ms = 30000;
     std::string tx_dir;
     std::vector<double> offsets = {0};
+    std::vector<unsigned> combine;
     bool verbose = false;
     auto num = [&](int& i, double lo, double hi) {
         if (i + 1 >= argc) die("%s needs a value", argv[i]);
@@ -234,6 +238,9 @@ int main(int argc, char** argv) {
         else if (a == "--offsets" && i + 1 < argc) {
             if (!gale::parse_offsets(argv[++i], offsets)) die("--offsets: comma-separated Hz, each within 1500");
         } else if (a == "--soft") ale::ALEDecoder::set_soft_combining(true);
+        else if (a == "--combine" && i + 1 < argc) {
+            if (!gale::parse_combine(argv[++i], combine)) die("--combine: 4, 8, 16 or a list of them");
+        }
         else if (a == "--max-fec") max_fec = unsigned(num(i, 0, 24));
         else if (a == "--twr-ms") cfg.twr_ms = num(i, 1, 600000);
         else if (a == "--tt-ms") cfg.tt_ms = num(i, 0, 60000);
@@ -319,6 +326,12 @@ int main(int argc, char** argv) {
                  w.offset_hz);
         ctl.on_word(w, w.t_end);
     }, cfg.aqc_enabled);
+    if (!combine.empty())
+        rx.set_combine(combine, [&](const ale::ALEWord& w, double off, unsigned k) {
+            if (ctl.idle())
+                logf("combined word %s %s K=%u fec %u votes %u offset %.0f", ale::WordParser::word_type_name(w.type),
+                     al::payload_chars(w.raw_payload & 0x1FFFFF).c_str(), k, w.fec_errors, w.unanimous_votes, off);
+        });
     al::Level level(busy_db);
     ctl.expect_sound();
     ctl.diagnostic = [&](const std::string& line, bool include_level) {

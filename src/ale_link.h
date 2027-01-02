@@ -21,6 +21,8 @@
 
 #pragma once
 
+#include "ale_combine.h"
+
 #include "ale_aqc.h"
 #include "freq_shift.h"
 #include "Modem/ale2g_modem.h"
@@ -359,18 +361,32 @@ public:
         return false;
     }
 
+    // A combining receiver (ale_combine.h) on every branch beside the per-word one: receive only.
+    // Its words go to `cb` alone, never to the per-word callback. Before the first push.
+    using CombinedCallback = std::function<void(const ale::ALEWord&, double offset_hz, unsigned k)>;
+    void set_combine(const std::vector<unsigned>& ks, CombinedCallback cb) {
+        combined_cb_ = std::move(cb);
+        for (auto& b : branches_) b->combine = std::make_unique<Combiner>(ks);
+    }
+
     // 8 kHz samples; `t_end` is the time of the last of them (ms).
     void push(const int16_t* x, size_t n, double t_end) {
         t_ = t_end;
+        pos_ += n;
         shifted_.resize(n);
         for (auto& b : branches_) {
-            if (b->offset_hz == 0) {
-                b->demod.push_samples(x, uint32_t(n));
-            } else {
+            const int16_t* audio = x;
+            if (b->offset_hz != 0) {
                 b->shift.process(x, shifted_.data(), uint32_t(n));
-                b->demod.push_samples(shifted_.data(), uint32_t(n));
+                audio = shifted_.data();
             }
+            b->demod.push_samples(audio, uint32_t(n));
+            if (b->combine)
+                b->combine->push(audio, n, [&](const ale::ALEWord& w, uint64_t end, unsigned k) {
+                    combined_.push_back({w, end, b->offset_hz, k});
+                });
         }
+        report_combined();
     }
 
 private:
@@ -378,8 +394,29 @@ private:
         double offset_hz;
         FreqShift shift;
         ale::ALE2GModem::Demodulator demod;
+        std::unique_ptr<Combiner> combine;
         explicit Branch(double off) : offset_hz(off), shift(-off, 8000) {}
     };
+    struct Combined {
+        ale::ALEWord word;
+        uint64_t end;
+        double offset_hz;
+        unsigned k;
+    };
+
+    // After every branch has had the samples, so the gate sees what any of them decoded.
+    void report_combined() {
+        if (combined_.empty()) return;
+        bool heard = heard_word_;
+        uint64_t at = word_at_;
+        for (auto& b : branches_)
+            if (b->demod.is_word_locked()) heard = true, at = pos_;
+        for (const auto& c : combined_) {
+            const uint32_t word = (static_cast<uint32_t>(c.word.type) & 7u) << 21 | c.word.raw_payload;
+            if (gate_.pass(word, c.end, heard, at)) combined_cb_(c.word, c.offset_hz, c.k);
+        }
+        combined_.clear();
+    }
 
     void word(const ale::ALEWord& w, double off) {
         // The same slot from another branch (within half a word): already reported.
@@ -397,6 +434,8 @@ private:
         r.offset_hz = off;
         r.aqc = w.alternate_format;
         if (r.valid) {
+            heard_word_ = true;
+            word_at_ = pos_;
             last_valid_t_ = t_;
             last_valid_corrected_ = r.fec > 0;
         } else if (t_ - last_any_t_ < TRW / 2) return;
@@ -408,6 +447,11 @@ private:
     Callback cb_;
     std::vector<std::unique_ptr<Branch>> branches_;
     std::vector<int16_t> shifted_;
+    CombinedCallback combined_cb_;
+    std::vector<Combined> combined_;
+    CombineGate gate_;
+    uint64_t pos_ = 0, word_at_ = 0;  // samples pushed; at the last valid word
+    bool heard_word_ = false;
     double t_ = 0, last_valid_t_ = -1e18, last_any_t_ = -1e18;
     bool last_valid_corrected_ = false;
 };
@@ -863,6 +907,9 @@ public:
 
     const Config& config() const { return cfg_; }
     Hs state() const { return hs_; }
+    // A combined word (Rx::set_combine) is reported only while the station is idle: no handshake,
+    // no link, no frame being received, not held.
+    bool idle() const { return hs_ == Hs::NONE && links_.empty() && frame_.empty() && !tx_out_ && !held_ && !hold_asked_; }
     const std::string& hs_peer() const { return hs_peer_; }
     const std::map<std::string, Link>& links() const { return links_; }
     bool linked(const std::string& a) const { return links_.count(a) > 0; }

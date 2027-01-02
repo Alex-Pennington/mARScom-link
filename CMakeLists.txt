@@ -92,6 +92,7 @@ if(BUILD_TESTING)
   target_link_libraries(ale_aqc_audio_test PRIVATE openale_rx)
   add_test(NAME ale_aqc_audio COMMAND ale_aqc_audio_test)
   add_test(NAME ale_aqc_handshake COMMAND ale_link_test --aqc)
+  add_test(NAME ale_combine_link COMMAND ale_link_test --combine)
   add_test(NAME ale_lqa_poll COMMAND ale_link_test --lqa-poll)
   add_test(NAME ale_collective COMMAND ale_link_test --collective)
   add_executable(ale_goertzel_test tests/ale_goertzel_test.cpp)
@@ -111,6 +112,10 @@ if(BUILD_TESTING)
   add_test(NAME ale_rx_timing COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/ale_rx_timing_test.py"
     $<TARGET_FILE:make_ale_wav> $<TARGET_FILE:ale-rx>)
+  add_test(NAME ale_combine COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ale_combine.py"
+    $<TARGET_FILE:make_ale_wav> $<TARGET_FILE:ale-rx> $<TARGET_FILE:ale-multi> $<TARGET_FILE:ale-link>)
+  set_tests_properties(ale_combine PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_CURRENT_BINARY_DIR}")
   add_test(NAME ale3g_pipe COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/ale3g_pipe_test.py"
     $<TARGET_FILE:ale3g-gen> $<TARGET_FILE:ale3g-decode>)
