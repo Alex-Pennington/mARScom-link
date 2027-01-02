@@ -1436,9 +1436,61 @@ class RejectReason(unittest.TestCase):
 
     def test_the_ptt_owner_did_not_report_it_keyed(self):
         self.submit(b"first")
-        self.key(B_ADDR, False, "not keyed: gale-key did not answer (timed out)")
+        self.key(B_ADDR, False, "gale-key did not answer (timed out): the frame may have gone out")
         self.assertEqual(self.reject(b"first"),
                          "this station has no confirmed transmission: the transmit key did not report it keyed")
+
+    def test_each_reason_of_a_frame_that_may_have_gone_out(self):
+        """The words of mARScom-station gale_rx arq_key_done and tools/radio_head.py for a frame that went out in
+        part, or may have; a cancelled one has the link's end in front (RadioAir.done)."""
+        halted = " This radio sends nothing now. Check that the radio does not transmit."
+        for why in ("keyed, then cut short: cut: EMCON is on",
+                    "keyed, then cut short: player exited 1: no card",
+                    "keyed, then: PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit (the "
+                    "watchdog is trying); played",
+                    "gale-key did not answer (timed out): the frame may have gone out",
+                    "may have gone out (draws-send exit 11): not known, never sent again." + halted,
+                    "EMCON is on: not known, may have gone out." + halted,
+                    "cut on the air: EMCON is on. Part or all of the frame may have gone out.",
+                    "The Pi had no word; its watch stopped the frame: how much went out is not known." + halted,
+                    "Connection to the Pi lost: the watch stops the frame about 5 s after; amount unknown." + halted):
+            cause = ("PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit"
+                     if "PTT OFF" in why else "the transmit key did not report it keyed")
+            for result, said in (("refused", why), ("cancelled", f"{aq.LINK_ENDED_WHY}: {why}")):
+                with self.subTest(said=said):
+                    self.assertEqual(aq.reject_text([{"result": result, "why": said}], self.NODE_WHY),
+                                     f"this station has no confirmed transmission: {cause}")
+                    self.assertTrue(aq.reject_text([{"result": "sent", "why": ""}, {"result": "refused", "why": said}],
+                                                   self.NODE_WHY).startswith(
+                        f"{self.NODE_WHY}; this station also has no confirmation for 1 of its 2 transmissions: "))
+
+    def test_ptt_off_not_sent_tells_the_operator_to_switch_the_radio_off(self):
+        why = ("keyed, then: PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit (the watchdog is "
+               "trying); played")
+        warning = "PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit"
+        stuck = {"result": "refused", "why": why}
+        other = {"result": "refused", "why": "keyed, then cut short: cut: EMCON is on"}
+        sent = {"result": "sent", "why": ""}
+        cancelled = {"result": "cancelled", "why": f"{aq.LINK_ENDED_WHY}: {why}"}
+        for entries, said in (
+                ([stuck], f"this station has no confirmed transmission: {warning}"),
+                ([other, other, stuck], f"this station has no confirmed transmission: {warning}"),
+                ([sent, stuck], f"{self.NODE_WHY}; this station also has no confirmation for 1 of its 2 "
+                                f"transmissions: {warning}"),
+                ([sent, cancelled], f"{self.NODE_WHY}; this station also has no confirmation for 1 of its 2 "
+                                    f"transmissions: {warning}")):
+            with self.subTest(said=said):
+                self.assertEqual(aq.reject_text(entries, self.NODE_WHY), said)
+
+    def test_a_refusal_before_the_key_is_not_one_that_may_have_gone_out(self):
+        for why in ("not keyed: busy: keyed", "not keyed: EMCON is on; not keyed",
+                    "not keyed: OSError: no table; not keyed", "not keyed: gale-key did not take the order (no socket)",
+                    "not keyed: draws-send refused its order or its settings (exit 2): nothing was keyed",
+                    "not keyed: EMCON is on: the frame was stopped before PTT on, and nothing was keyed",
+                    "not keyed: the watch of the connection did not start on the Pi: nothing was keyed"):
+            with self.subTest(why=why):
+                text = aq.reject_text([{"result": "refused", "why": why}], self.NODE_WHY)
+                self.assertTrue(text.startswith("this station did not transmit: "), text)
 
     def test_another_refusal_is_named_without_its_detail(self):
         self.r.refuse = "the radio is keyed under the claim"
