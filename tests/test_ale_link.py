@@ -459,7 +459,7 @@ class AleLinkTest(unittest.TestCase):
             for ctl in (a, b):
                 since = time.time()
                 ctl.send("STATUS")
-                self.assertEqual(ctl.wait(r"^STATUS ", 5, after=since)[1], "STATUS available links=-")
+                self.assertEqual(ctl.wait(r"^STATUS ", 5, after=since)[1].split(" chan=")[0], "STATUS available links=-")
         finally:
             pair.close()
 

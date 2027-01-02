@@ -47,7 +47,7 @@ class OverrideTest(base.TxDirTest):
         orderer = base.Control(port)
         orderer.send("LINK-OVERRIDE TSB")
         time.sleep(0.3)
-        orderer.close()
+        orderer.s.shutdown(socket.SHUT_RDWR)  # close() alone leaves it open while its reader waits in recv
         time.sleep(0.3)
         start = time.time()
         self.c.send("STATUS")

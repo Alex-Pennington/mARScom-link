@@ -586,7 +586,7 @@ public:
         local_tx_ = active;
         buf_.clear();
         acc_ = 0;
-        count_ = zeros_ = muted_run_ = 0;
+        count_ = zeros_ = zero_run_ = muted_run_ = 0;
     }
 
     void push(const int16_t* x, size_t n, double t_end) {
@@ -594,7 +594,9 @@ public:
         for (size_t i = 0; i < n; ++i) {
             buf_.push_back(x[i]);
             acc_ += double(x[i]) * x[i];
-            if (std::abs(int(x[i])) < 2) ++zeros_;
+            // A digital mute is a stretch of zeros. Quiet audio has as many, but scattered, and is audio.
+            zero_run_ = std::abs(int(x[i])) < 2 ? zero_run_ + 1 : 0;
+            zeros_ = std::max(zeros_, zero_run_);
             if (++count_ < block_) continue;
             const double p = acc_ / count_;
             const double t = t_end - double(n - 1 - i) / 8.0;
@@ -725,9 +727,8 @@ public:
 
     std::string readings() const {
         char b[128];
-        std::snprintf(b, sizeof b, "level=%.1f floor=%.1f over=%.1f busy_db=%.1f peak=%.1f kurt=%.2f",
-                      last_db(), floor_db(), last_db() - floor_db(), 10 * std::log10(margin_), shape_.peak(),
-                      shape_.kurtosis());
+        std::snprintf(b, sizeof b, "level=%.1f floor=%.1f over=%.1f busy_db=%.1f",
+                      last_db(), floor_db(), last_db() - floor_db(), 10 * std::log10(margin_));
         return b;
     }
 
@@ -787,7 +788,7 @@ private:
     bool on_;
     bool local_tx_ = false, frozen_ = false;
     double resume_at_ = -1e18;
-    size_t block_, count_ = 0, zeros_ = 0;
+    size_t block_, count_ = 0, zeros_ = 0, zero_run_ = 0;
     double hang_ms_;
     size_t settle_, muted_run_ = 0, learned_ = 0;
     SignalShape shape_;

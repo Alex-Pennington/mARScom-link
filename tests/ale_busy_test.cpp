@@ -553,6 +553,17 @@ void dial_change() {
     }
 }
 
+// A receiver turned low: many samples are near zero, and it is still audio, not a mute.
+void quiet_audio() {
+    std::printf("quiet audio is heard:\n");
+    for (double gain : {0.3, 0.1, 0.03}) {
+        Air air(21);
+        air.run(5000, nullptr, 0, gain, [] {});
+        const std::string w = words(air.level, air.t, false, false, 0);
+        CHECK(w.empty() || w.rfind("chan=clear", 0) == 0, "noise at %.2f of full: %s", gain, w.c_str());
+    }
+}
+
 // Audio that may be late, a hold's owed block, and a start on a signal.
 void late_and_start() {
     std::printf("late audio, a hold's block, a start on a signal:\n");
@@ -615,6 +626,7 @@ int main(int argc, char** argv) {
     channel_words();
     dial_change();
     late_and_start();
+    quiet_audio();
     override_one_call();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
