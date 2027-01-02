@@ -142,6 +142,14 @@ def run_reply(test, floor, prepare=True):
     return go, e, m, events, end
 
 
+class TheRefusalNamesNobody(unittest.TestCase):
+    def test_automatic_call_from_the_unit(self):
+        m = manager([])
+        m.r.unit = lambda: True
+        self.assertEqual(m.claim_refusal(SVC, "automatic", PEER),
+                         f"no automatic ALE call to {PEER} from the 857Draws unit: only the operator places a call there")
+
+
 class Expiry(unittest.TestCase):
     def test_caller_deadline_from_measured_playback(self):
         e = endpoint(self)

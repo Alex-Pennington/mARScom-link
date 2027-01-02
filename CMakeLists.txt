@@ -94,6 +94,9 @@ if(BUILD_TESTING)
   add_test(NAME ale_aqc_handshake COMMAND ale_link_test --aqc)
   add_test(NAME ale_lqa_poll COMMAND ale_link_test --lqa-poll)
   add_test(NAME ale_collective COMMAND ale_link_test --collective)
+  # The complete run, about 2 minutes. It does not run the --aqc and --lqa-poll checks, which have
+  # their own tests above, and --collective repeats a part of it. ctest leaves no check out.
+  add_test(NAME ale_link COMMAND ale_link_test)
   add_executable(ale_goertzel_test tests/ale_goertzel_test.cpp)
   target_link_libraries(ale_goertzel_test PRIVATE openale_rx)
   add_test(NAME ale_goertzel COMMAND ale_goertzel_test)
