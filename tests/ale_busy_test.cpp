@@ -9,6 +9,7 @@
 
 #include "ale_link.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -46,6 +47,20 @@ template <class C>
 auto withdraw(C& c, int) -> decltype(c.withdraw_override(), void()) { c.withdraw_override(); }
 template <class C>
 void withdraw(C&, long) {}
+
+// The controller told what the detector reads, as src/ale_link.cpp does.
+template <class C, class L>
+auto tell(C& c, const L& l, double t, int) -> decltype(l.settling(t), void()) {
+    c.set_busy(l.occupied(t), t, l.busy(t), !l.settling(t));
+}
+template <class C, class L>
+void tell(C& c, const L& l, double t, long) { c.set_busy(l.busy(t), t); }
+template <class L>
+auto retune(L& l, const std::string& key, double t, int) -> decltype(l.retune(key, t, 0.0), void()) {
+    l.retune(key, t, al::FEED_STALL_MS);
+}
+template <class L>
+void retune(L&, const std::string&, double, long) {}
 
 // STATUS's channel words (none on the detector of before).
 template <class L>
@@ -171,6 +186,15 @@ struct Air {
             each();
         }
     }
+    // The longest the channel reads not occupied at a stretch: a call goes after Twt of that.
+    double longest_free(double ms, Source* s, double snr) {
+        double run_ms = 0, longest = 0;
+        run(ms, s, snr, 1, [&] {
+            run_ms = occupied(level, t, 0) ? 0 : run_ms + 10;
+            longest = std::max(longest, run_ms);
+        });
+        return longest;
+    }
     // The share of the time the channel reads busy.
     double busy_share(double ms, Source* s, double snr, double noise_gain = 1) {
         size_t n = 0, b = 0;
@@ -225,6 +249,12 @@ void steady() {
             Source s(k, 5);
             air.run(30000, nullptr, 0, 1, [] {});
             air.run(3000, &s, snr, 1, [] {});
+            // Voice has real pauses: what counts is that none is long enough for a call (Twt, 2 s).
+            if (k == Kind::voice) {
+                const double free = air.longest_free(200000, &s, snr);
+                CHECK(free < 2000, "%s at %.0f dB: free for %.0f ms at a stretch", name(k), snr, free);
+                continue;
+            }
             const double share = air.busy_share(200000, &s, snr);
             CHECK(share > 0.99, "%s at %.0f dB reads busy %.3f of 200 s", name(k), snr, share);
         }
@@ -237,6 +267,11 @@ void at_the_start() {
             Air air(12);
             Source s(k, 5);
             air.run(1500, &s, snr, 1, [] {});
+            if (k == Kind::voice) {
+                const double free = air.longest_free(60000, &s, snr);
+                CHECK(free < 2000, "%s at %.0f dB, there at the start: free %.0f ms", name(k), snr, free);
+                continue;
+            }
             const double share = air.busy_share(60000, &s, snr);
             CHECK(share > 0.99, "%s at %.0f dB, there at the start: busy %.3f", name(k), snr, share);
         }
@@ -355,7 +390,7 @@ struct Call {
     void run(double ms) {
         double tx_end = -1;
         air.run(ms, snr > -100 ? &s : nullptr, snr, 1, [&] {
-            ctl.set_busy(occupied(air.level, air.t, 0), air.t);
+            tell(ctl, air.level, air.t, 0);
             ctl.tick(air.t);
             if (auto w = ctl.take_tx(air.t)) {
                 keyed.push_back(air.t);
@@ -447,6 +482,55 @@ void override_one_call() {
     }
 }
 
+// A dial change: nothing of the old channel counts for the new one, and a call on a quiet one waits no longer
+// than the feed's delay and Twt.
+void dial_change() {
+    std::printf("a dial change:\n");
+    for (const char* key : {"", "B"}) {
+        // A quiet new channel: the call keys FEED_STALL_MS and Twt after the change.
+        Call c;
+        c.run(8000);
+        const double at = c.air.t;
+        retune(c.air.level, key, at, 0);
+        c.ctl.dial_changed(at);
+        c.ctl.link("TSB", at);
+        c.run(6000);
+        CHECK(!c.keyed.empty() && c.keyed[0] - at <= al::FEED_STALL_MS + c.cfg().twt_ms + 30,
+              "key \"%s\": keyed %.0f ms after the change", key, c.keyed.empty() ? -1 : c.keyed[0] - at);
+        CHECK(!c.keyed.empty() && c.keyed[0] - at >= al::FEED_STALL_MS + c.cfg().twt_ms - 30, "and not before");
+    }
+    for (Kind k : SIGNALS)
+        for (const char* key : {"", "B"}) {
+            // A loud old channel (noise 20 dB up), then a signal 10 dB over a quiet one, so under the old floor.
+            Air air(17);
+            Source s(k, 5);
+            air.run(10000, nullptr, 0, 10, [] {});
+            retune(air.level, key, air.t, 0);
+            // Never clear; voice has real pauses, and none may be long enough for a call.
+            double run_ms = 0, longest = 0;
+            air.run(20000, &s, 10, 1, [&] {
+                const std::string w = words(air.level, air.t, false, false, 0);
+                const bool clear = w.empty() ? !occupied(air.level, air.t, 0) : w.rfind("chan=clear", 0) == 0;
+                run_ms = clear ? run_ms + 10 : 0;
+                longest = std::max(longest, run_ms);
+            });
+            CHECK(longest < (k == Kind::voice ? 2000 : 10), "%s under the old floor, key \"%s\": clear %.0f ms",
+                  name(k), key, longest);
+        }
+    {
+        // A quiet new channel is unknown until the delay and 1 s of its own blocks, then clear.
+        Air air(18);
+        air.run(10000, nullptr, 0, 10, [] {});
+        const double at = air.t;
+        retune(air.level, "", at, 0);
+        double first = -1;
+        air.run(6000, nullptr, 0, 1, [&] {
+            if (first < 0 && words(air.level, air.t, false, false, 0).rfind("chan=clear", 0) == 0) first = air.t - at;
+        });
+        CHECK(first >= al::FEED_STALL_MS + 1000 - 10 && first <= al::FEED_STALL_MS + 1200, "first clear at %.0f ms", first);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -458,6 +542,7 @@ int main(int argc, char** argv) {
     noise_and_end();
     unknown_is_not_clear();
     channel_words();
+    dial_change();
     override_one_call();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);

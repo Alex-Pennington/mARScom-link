@@ -780,7 +780,7 @@ int main(int argc, char** argv) {
             if (!d8.empty()) ctl.heard(now);
         }
         const bool unheard = ctl.hold_asked() && !level.observed_since(hold_start);
-        ctl.set_busy(level.occupied(now) || unheard, now, level.busy(now) || unheard);
+        ctl.set_busy(level.occupied(now) || unheard, now, level.busy(now) || unheard, unheard || !level.settling(now));
 
         // Control clients.
         if (pf[2].revents & POLLIN) {

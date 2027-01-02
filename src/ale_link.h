@@ -642,6 +642,7 @@ public:
         }
         run_.clear();
         forget_shape();
+        learned_ = 0;  // nothing of this channel is known yet: unknown until settle_ blocks of it are learned
         skip_until_ = now + lag_ms;
     }
     // The level alone: a block over the floor by the margin, now or within hang_ms. It ends hang_ms after
@@ -684,6 +685,12 @@ public:
         if (busy(now) || signal(now)) return true;
         const auto s = state(now, false, false);
         return s.heard == Channel::unknown && std::strcmp(s.why, "tx") != 0;
+    }
+    // Only the floor and the spectrum test are still to come (a start, a new channel), and nothing reads busy:
+    // not clear, but this time is listening and does not start Twt again (A.5.4.7.1).
+    bool settling(double now) const {
+        const auto s = state(now, false, false);
+        return s.heard == Channel::unknown && !std::strcmp(s.why, "no-floor") && !busy(now) && !signal(now);
     }
     // "chan=busy|clear over=DB" (no over= for a frame arriving with no level to give), or
     // "chan=unknown why=tx|off|no-audio|no-floor". Only clear means clear.
@@ -1317,10 +1324,13 @@ public:
     // The detector's verdict (Level::occupied). `level`: the level alone (Level::busy), which is what holds a
     // channel change reply and, while a link is up, the station's modem: those are turns inside an exchange,
     // not the start of one (A.5.4.7), and must not be late. Not given: the same as `busy`.
-    void set_busy(bool busy, double now, std::optional<bool> level = std::nullopt) {
+    // `heard_busy` false: not clear only because the channel is not yet known (Level::settling): nothing is sent,
+    // and Twt is not started again.
+    void set_busy(bool busy, double now, std::optional<bool> level = std::nullopt, bool heard_busy = true) {
         level_busy_ = busy;
         level_fast_ = level.value_or(busy);
-        if (busy) last_busy_ = now;
+        level_heard_ = busy && heard_busy;
+        if (level_heard_) last_busy_ = now;
     }
 
     // An operator's order, given by a person, for ONE call: no listening before it (A.5.4.7.3, emergency use).
@@ -1487,7 +1497,7 @@ public:
 
     void tick(double now) {
         try_grant(now);
-        if (busy(now)) last_busy_ = now;
+        if (busy(now) && (level_heard_ || !frame_.empty() || tx_out_ || held_)) last_busy_ = now;
         if (sound_ && now - *sound_ >= FEED_STALL_MS) {
             listen_from_ = std::max(listen_from_, now);
             if (!tx_out_ && !held_) deaf_at_ = now;
@@ -2363,7 +2373,7 @@ private:
         return seed_;
     }
     double last_busy_;
-    bool level_busy_ = false, level_fast_ = false;
+    bool level_busy_ = false, level_fast_ = false, level_heard_ = false;
     std::string override_for_;  // the operator's order: the peer of the one call that does not listen
     std::optional<TxFrame> tx_;
     bool tx_out_ = false;
