@@ -580,6 +580,99 @@ void test_busy() {
     if (f) std::printf("  continuous traffic: FAILED \"%s\" after %.0f ms\n", f->text.c_str(), f->t - t1);
 }
 
+// RELEASE of a call that is still listening stops it: one FAILED, nothing keyed, and the next call is its own.
+void test_release_listening() {
+    std::printf("release while listening:\n");
+    al::Config ca = config("TSA");
+    ca.busy_max_ms = 10000;
+    auto failed = [](const Station& s) {
+        int n = 0;
+        for (auto& e : s.events) n += e.kind == al::Event::FAILED;
+        return n;
+    };
+    {
+        Sim s(ca, config("TSB"), 10, 31);
+        s.run_until(3000);
+        s.int_from = s.t;
+        s.int_to = s.t + 4000;
+        s.run_until(s.t + 500);
+        s.a.ctl.link("TSB", s.t);
+        s.run_until(s.t + 2000);
+        s.a.ctl.release("TSB", s.t);
+        CHECK(s.a.ctl.state() == al::Controller::Hs::NONE, "no handshake left: %s",
+              al::Controller::hs_name(s.a.ctl.state()));
+        s.run_until(s.t + 20000);
+        CHECK(failed(s.a) == 1, "FAILED once (%d)", failed(s.a));
+        CHECK(s.a.tx_spans.empty(), "nothing keyed after the quiet time (%zu)", s.a.tx_spans.size());
+    }
+    {
+        // The same while it listens again for its retry.
+        Sim s(ca, config("TSB"), 10, 32);
+        s.b.present = false;
+        s.run_until(3000);
+        s.a.ctl.link("TSB", s.t);
+        const bool again = s.run_until(s.t + 30000, [&] {
+            return s.a.tx_spans.size() == 1 && s.a.ctl.state() == al::Controller::Hs::LBT;
+        });
+        CHECK(again, "listening for the retry");
+        s.a.ctl.release("TSB", s.t);
+        CHECK(s.a.ctl.state() == al::Controller::Hs::NONE, "no handshake left");
+        s.run_until(s.t + 20000);
+        CHECK(failed(s.a) == 1 && s.a.tx_spans.size() == 1, "FAILED %d, keyed %zu times", failed(s.a),
+              s.a.tx_spans.size());
+    }
+    {
+        // A new call to the same station: its own text, after its own listen.
+        Sim s(ca, config("TSB"), 10, 33);
+        s.run_until(3000);
+        s.int_from = s.t;
+        s.int_to = s.t + 8000;
+        s.run_until(s.t + 500);
+        s.a.ctl.link("TSB", s.t, "OLD TEXT");
+        s.run_until(s.t + 5500);
+        s.a.ctl.release("TSB", s.t);
+        s.a.ctl.link("TSB", s.t, "NEW TEXT");
+        s.run_until(s.t + 30000);
+        int olds = 0, news = 0;
+        for (auto& e : s.b.events) {
+            if (e.kind != al::Event::AMD) continue;
+            olds += e.text.find("OLD") != std::string::npos;
+            news += e.text.find("NEW") != std::string::npos;
+        }
+        CHECK(olds == 0 && news == 1, "B hears only the new text (old %d, new %d)", olds, news);
+        CHECK(!s.a.tx_spans.empty() && s.a.tx_spans[0].first >= s.int_to + ca.twt_ms - 1,
+              "after the traffic and Twt");
+        CHECK(failed(s.a) == 1, "only the released call failed (%d)", failed(s.a));
+    }
+    {
+        // A queued call released does not touch the one listening; the listening one released lets the next start.
+        Sim s(ca, config("TSB"), 10, 34);
+        s.run_until(3000);
+        s.int_from = s.t;
+        s.int_to = s.t + 4000;
+        s.run_until(s.t + 500);
+        s.a.ctl.link("TSC", s.t);
+        s.a.ctl.link("TSD", s.t);
+        s.a.ctl.release("TSD", s.t);
+        CHECK(s.a.ctl.state() == al::Controller::Hs::LBT && s.a.ctl.hs_peer() == "TSC", "TSC still listens");
+        s.a.ctl.link("TSB", s.t);
+        s.a.ctl.release("TSC", s.t);
+        CHECK(s.a.ctl.state() == al::Controller::Hs::LBT && s.a.ctl.hs_peer() == "TSB", "the next call listens");
+        CHECK(s.run_until(s.t + 20000, [&] { return s.a.ctl.linked("TSB"); }), "and links");
+    }
+    {
+        // After the frame is handed out, as built (not changed here): FAILED is reported and the call goes on.
+        Sim s(ca, config("TSB"), 10, 35);
+        s.run_until(3000);
+        s.a.ctl.link("TSB", s.t);
+        s.run_until(s.t + 30000, [&] { return s.a.ctl.state() == al::Controller::Hs::CALL_TX; });
+        s.a.ctl.release("TSB", s.t);
+        s.run_until(s.t + 15000);
+        std::printf("  released while the call is on the air: FAILED %d, A keyed %zu, linked %s\n", failed(s.a),
+                    s.a.tx_spans.size(), s.a.ctl.linked("TSB") ? "yes" : "no");
+    }
+}
+
 // The floor after our own key (listen before transmit, A.5.4.7; docs/ale-link.md, "Listen before
 // transmit and the floor"). The receive audio's shape is the one Gangleri's FT-897D gave on
 // choice 6, 2026-12-01 (levels in dB of block power): the channel's noise at 45.5, our key's
@@ -1811,6 +1904,7 @@ int main(int argc, char** argv) {
     test_amd();
     test_extended();
     test_busy();
+    test_release_listening();
     test_dial_change();
     test_own_key();
     test_no_receive_sound();

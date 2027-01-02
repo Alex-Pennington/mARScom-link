@@ -1232,7 +1232,15 @@ public:
         for (auto it = requests_.begin(); it != requests_.end(); ++it) {
             if (it->peer == peer) {
                 requests_.erase(it);
+                // The call being listened for ends here: else its listen runs on and it keys after FAILED,
+                // with the released call's AMD and scan time.
+                const bool listening = hs_ == Hs::LBT && hs_peer_ == peer;
+                if (listening) set_hs(Hs::NONE, now);
                 fail(peer, "released before linking", now);
+                if (listening) {
+                    try_grant(now);
+                    start_next(now);
+                }
                 return;
             }
         }
