@@ -1782,6 +1782,70 @@ static void test_collective_audio() {
     }
 }
 
+// STATUS's channel word (al::channel_state, as src/ale_link.cpp sends it): clear only when the receiver knows.
+static void test_channel_report() {
+    std::printf("channel report:\n");
+    std::mt19937 rng(14);
+    std::normal_distribution<double> n01{0.0, 1.0};
+    al::Level level(4.0);
+    double t = 0;
+    const auto feed = [&](double ms, double rms) {  // 10 ms pushes, as the program's
+        for (const double end = t + ms; t < end;) {
+            int16_t x[STEP];
+            for (auto& v : x) v = int16_t(std::lround(rms * n01(rng)));
+            level.push(x, STEP, t += STEP / 8.0);
+        }
+    };
+    const auto is = [&](const char* want, bool transmitting = false, bool receiving = false) {
+        const std::string got = al::channel_state(level, t, transmitting, receiving);
+        CHECK(got.substr(0, got.find(' ')) == want, "want %s at %.0f ms, got %s", want, t, got.c_str());
+        return got;
+    };
+    const auto over = [](const std::string& line) {
+        const auto at = line.find(" over=");
+        return at == std::string::npos ? -999.0 : std::atof(line.c_str() + at + 6);
+    };
+    is("chan=unknown");               // nothing heard
+    is("chan=busy", false, true);     // a frame arriving is busy without a level
+    feed(100, 300);
+    is("chan=unknown");               // the first block only seeds the floor
+    feed(1500, 300);
+    const std::string quiet = is("chan=clear");
+    CHECK(std::fabs(over(quiet)) < 4, "quiet: %s", quiet.c_str());
+    CHECK(over(is("chan=busy", false, true)) != -999.0, "a frame under the threshold is busy, with its level");
+    feed(200, 3000);
+    const std::string loud = is("chan=busy");
+    CHECK(over(loud) > 4 && level.busy(t), "loud: %s", loud.c_str());
+    // The feed stops, straight after a loud block: never "clear".
+    for (double gap = 0; gap < 2000; gap += 10, t += 10)
+        CHECK(al::channel_state(level, t, false, false).rfind("chan=clear", 0) != 0, "clear %.0f ms into a stall", gap);
+    is("chan=unknown");
+    feed(200, 300);
+    is("chan=clear");
+    feed(600, 0);  // digital zeros: a muted receiver
+    is("chan=unknown");
+    feed(500, 300);
+    is("chan=unknown", true);  // a frame of ours, or a hold
+    level.local_tx(true, t);   // another transmitter: the detector hears nothing
+    feed(1000, 300);
+    is("chan=unknown");
+    level.local_tx(false, t);
+    is("chan=unknown");        // until a block is heard again
+    feed(600, 300);
+    is("chan=clear");
+    al::Level off(0);
+    CHECK(al::channel_state(off, 0, false, false) == "chan=unknown", "detector off");
+
+    // The controller says when a frame is arriving, and stops saying it once the frame has ended.
+    Sim s(config("TSA"), config("TSB"), 10, 14);
+    s.run_until(3000);
+    CHECK(!s.b.ctl.receiving(), "nothing arriving on a quiet channel");
+    s.a.ctl.link("TSB", s.t);
+    CHECK(s.run_until(20000, [&] { return s.b.ctl.receiving(); }), "A's call is arriving at B");
+    CHECK(al::channel_state(s.b.level, s.t, s.b.keyed(), s.b.ctl.receiving()).rfind("chan=busy", 0) == 0, "busy while it arrives");
+    CHECK(s.run_until(40000, [&] { return s.a.ctl.linked("TSB") && !s.b.ctl.receiving(); }), "the frame ends");
+}
+
 int main(int argc, char** argv) {
 
     if (argc > 1 && !std::strcmp(argv[1], "--aqc")) {
@@ -1814,6 +1878,7 @@ int main(int argc, char** argv) {
     test_dial_change();
     test_own_key();
     test_no_receive_sound();
+    test_channel_report();
     test_floor_after_key();
     test_crossed();
     test_not_keyed();

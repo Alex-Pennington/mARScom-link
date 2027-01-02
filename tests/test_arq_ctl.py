@@ -473,6 +473,58 @@ class Gate(unittest.TestCase):
 
 @unittest.skipUnless(os.access(NODE, os.X_OK) and os.access(CHANNEL, os.X_OK),
                      f"no s5066-node and s5066-channel in {BUILD}")
+class ChannelLabel(unittest.TestCase):
+    """status.ale.channel: ale-link's STATUS channel word, passed on by ale_ctl.Manager's view."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.r = FakeRunner(d.name, A_ADDR, {})
+        self.r.claims = {}
+        self.m = ale_ctl.Manager(self.r)
+        self.now = 100.0
+        self.m.clock = lambda: self.now
+        self.m.radio = lambda: (None, "no radio")
+        self.proc = self.m.proc = FakeProc()
+        self.proc.connected = lambda: True
+
+    def channel(self, line=None):
+        if line:
+            self.m.on_line(line)
+        return self.m.view()["channel"]
+
+    def test_status_is_asked_with_no_link_held(self):
+        for mono in (10.0, 11.0, 10.0 + ale_ctl.STATUS_EVERY_S):
+            self.m.liveness(mono)
+        self.assertEqual(self.proc.sent, ["STATUS", "STATUS"])
+
+    def test_the_word_and_the_level(self):
+        self.assertEqual(self.channel(), {"state": "unknown"})
+        self.assertEqual(self.channel("STATUS available links=- chan=clear over=0.4"),
+                         {"state": "clear", "age_s": 0.0, "over_db": 0.4})
+        self.assertEqual(self.channel("STATUS available links=- chan=busy over=12.5 hold-asked wait=busy"),
+                         {"state": "busy", "age_s": 0.0, "over_db": 12.5})
+        for state in ("unknown", "busy"):  # no level given
+            self.assertEqual(self.channel(f"STATUS available links=- chan={state}"), {"state": state, "age_s": 0.0})
+
+    def test_never_clear_when_not_known(self):
+        clear = "STATUS available links=- chan=clear over=0.4"
+        self.channel(clear)
+        self.now += ale_ctl.STATUS_EVERY_S + 2  # ale-link has said nothing since
+        self.assertEqual(self.channel(), {"state": "unknown"})
+        self.channel(clear)
+        self.assertEqual(self.channel("STATUS ready links=-"), {"state": "unknown"}, "a modem that says no word")
+        self.channel(clear)
+        self.m.local_tx_active = True
+        self.assertEqual(self.channel(), {"state": "unknown"}, "the station transmits")
+        self.m.local_tx_active = False
+        self.m.proc = FakeProc()  # another ale-link: the old one's word is not its
+        self.m.proc.connected = lambda: True
+        self.assertEqual(self.channel(), {"state": "unknown"})
+        self.m.proc = None
+        self.assertEqual(self.channel(), {"state": "unknown"})
+
+
 class Pair(unittest.TestCase):
     """Har calls (A), Gangleri answers (B): two real nodes behind two managers, over s5066-channel."""
 

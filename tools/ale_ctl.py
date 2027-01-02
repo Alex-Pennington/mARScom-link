@@ -116,6 +116,9 @@ STATUS_EVERY_S = 5.0
 SILENT_MAX_S = 3 * TWA_S
 STATUS_MISSING_MAX = 2
 STATUS_RE = re.compile(r"^STATUS (\S+) links=(\S+)")
+# STATUS's channel word (src/ale_link.h channel_state): busy or clear with the level over the noise floor, or
+# unknown. RLSU's modem and an older ale-link send none.
+CHAN_RE = re.compile(r" chan=(busy|clear|unknown)(?: over=(-?\d+\.\d))?(?= |$)")
 # A link ended on Twa (MIL-STD-188-141B A.5.5.3.5.2): ale-link reports UNLINKED with this why, then keys a courtesy
 # TWAS (src/ale_link.h, twas_on_twa, on by default). The link's claim is kept for that frame (state "ending") and
 # released when it is done, so the radio is not retuned under it; a TWAS that is not asked for within TWAS_WAIT_S
@@ -437,6 +440,7 @@ class Manager:
         self.heard_mono = None  # the last line from ale-link (time.monotonic()), while a claim holds a link
         self.status_at = 0.0    # the next STATUS asked of ale-link while a claim holds a link
         self.missing = {}       # peer: STATUS replies running that did not list a linked claim's peer
+        self.channel = None     # STATUS's channel word: (CHAN_RE match or None, self.clock(), the Proc that said it)
         self.clock = time.monotonic  # the liveness bound's clock (the tests give their own)
 
     # -- settings
@@ -633,6 +637,10 @@ class Manager:
         if self.proc is None or not self.proc.connected() or not self.link_claims():
             self.heard_mono = None
             self.missing.clear()
+            # status.ale.channel is wanted with no link held too; only ale-link says it.
+            if self.proc is not None and self.proc.connected() and not self.rlsu() and mono >= self.status_at:
+                self.status_at = mono + STATUS_EVERY_S
+                self.proc.send("STATUS")
             return
         if self.heard_mono is None:
             self.heard_mono, self.status_at = mono, mono
@@ -649,6 +657,7 @@ class Manager:
         m = STATUS_RE.match(ln)
         if not m:
             return
+        self.channel = (CHAN_RE.search(ln), self.clock(), self.proc)
         if self.holding and not self.held:
             wait = re.search(r" hold-asked wait=(tx|audio|busy|frame-or-handshake)$", ln)
             if wait:
@@ -1836,12 +1845,26 @@ class Manager:
                         choices.append({"service": svc, "channel": row["label"], "role": role})
         return choices
 
+    def channel_view(self):
+        """status.ale.channel, a label only: {"state": busy, clear or unknown}. One that
+        ale-link said also has age_s, and over_db (the level over the noise floor) when it gave one. A reading older
+        than the next STATUS asked, or from another ale-link than the one running, is unknown."""
+        m, at, proc = self.channel or (None, 0.0, None)
+        age = self.clock() - at
+        if self.frames or self.held or self.local_tx_active:
+            return {"state": "unknown"}
+        if not m or proc is not self.proc or not proc or not proc.connected() or age > STATUS_EVERY_S + 1.0:
+            return {"state": "unknown"}
+        over = {} if m[2] is None else {"over_db": float(m[2])}
+        return dict(state=m[1], age_s=round(age, 1), **over)
+
     def view(self):
         name, why = self.radio()
         running = self.proc is not None and all(p.connected() for p in self.modems.values() or (self.proc,))
         return {"radio": name, "running": running,
                 "service": self.proc.service if self.proc else None, "why": self.why if self.proc is None else "",
                 "generations": [g for g, p in self.modems.items() if p.connected()],
+                "channel": self.channel_view(),
                 "lqa_poll": bool(name and self.lqa_poll_enabled()),
                 "lqa_select": bool(name and self.lqa_max_age()),
                 "lqa_max_age_s": self.lqa_max_age(),

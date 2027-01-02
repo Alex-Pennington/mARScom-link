@@ -25,7 +25,12 @@
 //   RELEASE ADDR          end the link to ADDR (a TWAS frame)
 //   ACTIVITY ADDR [MS]    traffic with ADDR: restart Twa, optionally with a longer preset
 //   SPECTRUM ON|OFF       subscribe to this channel’s audio spectrum on this connection
-//   STATUS                answered by one STATUS line
+//   STATUS                answered by one line:
+//                         STATUS state links=L chan=C [over=DB] [held | hold-asked wait=W]
+//                         C: busy or clear, with the newest 100 ms block's level over the noise floor, dB
+//                         (over= absent for a frame arriving with no level to give), or unknown: the
+//                         station transmits (a frame of ours, LOCAL-TX, a hold), the receive feed has
+//                         stopped or is muted, no noise floor yet, or --busy-db 0. Only clear means clear.
 //   HOLD                  the station's modem wants the radio: answered HELD once nothing of
 //                         ours is on the air, no handshake of ours is under way and the
 //                         channel is clear (no level over the floor, no frame arriving); until
@@ -508,7 +513,10 @@ int main(int argc, char** argv) {
             std::string links;
             for (auto& [p, l] : ctl.links()) links += (links.empty() ? "" : ",") + p + (l.caller ? "(caller)" : "(called)");
             c.out += "STATUS " + std::string(al::Controller::hs_name(ctl.state())) + " links=" +
-                     (links.empty() ? "-" : links) + (ctl.held() ? " held" : ctl.hold_asked() ? " hold-asked" : "") +
+                     (links.empty() ? "-" : links) + " " + al::channel_state(level, now,
+                         ctl.transmitting() || ctl.held() || std::any_of(clients.begin(), clients.end(),
+                             [](const auto& item) { return item.second.local_tx; }),
+                         ctl.receiving()) + (ctl.held() ? " held" : ctl.hold_asked() ? " hold-asked" : "") +
                      (ctl.hold_asked() ? std::string(" wait=") +
                          (ctl.transmitting() ? "tx" : !level.observed_since(hold_start) ? "audio" :
                           level.busy(now) ? "busy" : "frame-or-handshake") : "") + "\n";
