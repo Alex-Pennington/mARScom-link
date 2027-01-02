@@ -798,9 +798,10 @@ class Manager:
         """None when a claim with `to` may be taken, else why (the claim's refusal)."""
         if kind not in ("operator", "automatic"):
             return "a claim with to is an operator or automatic claim: it keys ALE frames"
+        # Alex, 2026-12-01: only the operator places a call from the unit.
         if self.r.unit() and kind != "operator":
             return (f"no automatic ALE call to {to} from the 857Draws unit: only the operator places a call "
-                    "there (Alex, 2026-12-01)")
+                    "there")
         if not call_kind(to):
             return "to must be an individual ALE address, group, AllCall or AnyCall"
         why = self.radio()[1] or self.service_refusal(svc)
