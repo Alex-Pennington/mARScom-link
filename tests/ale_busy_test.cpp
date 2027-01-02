@@ -526,6 +526,20 @@ void dial_change() {
                   name(k), key, longest);
         }
     {
+        // A place with no name leaves no floor behind under the last name.
+        Air air(20);
+        air.run(5000, nullptr, 0, 1, [] {});
+        retune(air.level, "A", air.t, 0);
+        air.run(5000, nullptr, 0, 1, [] {});
+        retune(air.level, "", air.t, 0);
+        air.run(5000, nullptr, 0, 10, [] {});  // an unnamed place with 20 dB more noise
+        retune(air.level, "B", air.t, 0);
+        air.run(5000, nullptr, 0, 1, [] {});
+        retune(air.level, "A", air.t, 0);
+        const double share = air.busy_share(20000, nullptr, 0);
+        CHECK(share < 0.15, "back on A after an unnamed place: busy %.3f", share);
+    }
+    {
         // A quiet new channel is unknown until the delay and 1 s of its own blocks, then clear.
         Air air(18);
         air.run(10000, nullptr, 0, 10, [] {});

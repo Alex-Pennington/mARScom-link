@@ -631,10 +631,10 @@ public:
         }
     }
     // The radio is on another channel or mode from `now`. Audio within `lag_ms` may be the old one's: nothing
-    // is learned from it. `name` (any stable key of the channel, "" when not known): the floor of the channel
-    // left is kept, and a channel heard within FLOOR_AGE_MS gets its own back.
+    // is learned from it. `name` (any stable key of the channel, "" when not known): the floor of the named
+    // channel left is kept (a place with no name leaves none), and a channel heard within FLOOR_AGE_MS gets its own back.
     void retune(const std::string& name, double now, double lag_ms) {
-        if (!name.empty() && name != channel_) {
+        if (name != channel_) {
             if (floor_ > 0 && !channel_.empty()) floors_[channel_] = {floor_, now};
             const auto it = floors_.find(name);
             if (it != floors_.end() && now - it->second.second < FLOOR_AGE_MS) floor_ = it->second.first;
