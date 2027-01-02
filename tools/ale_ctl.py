@@ -116,6 +116,12 @@ STATUS_EVERY_S = 5.0
 SILENT_MAX_S = 3 * TWA_S
 STATUS_MISSING_MAX = 2
 STATUS_RE = re.compile(r"^STATUS (\S+) links=(\S+)")
+# STATUS's channel word (src/ale_link.h channel_state): busy or clear with the level over the noise floor, or
+# unknown. why=WORD after it says more. RLSU's modem and an older ale-link send none.
+CHAN_RE = re.compile(r" chan=(busy|clear|unknown)(?: over=(-?\d+\.\d))?(?: why=([\w-]+))?(?= |$)")
+# With no link held, the next STATUS after a dial change or our own transmission is asked this much later: ale-link
+# reads the channel from its last 400 ms of audio, which at once is still from before.
+STATUS_SETTLE_S = 1.0
 # A link ended on Twa (MIL-STD-188-141B A.5.5.3.5.2): ale-link reports UNLINKED with this why, then keys a courtesy
 # TWAS (src/ale_link.h, twas_on_twa, on by default). The link's claim is kept for that frame (state "ending") and
 # released when it is done, so the radio is not retuned under it; a TWAS that is not asked for within TWAS_WAIT_S
@@ -437,6 +443,10 @@ class Manager:
         self.heard_mono = None  # the last line from ale-link (time.monotonic()), while a claim holds a link
         self.status_at = 0.0    # the next STATUS asked of ale-link while a claim holds a link
         self.missing = {}       # peer: STATUS replies running that did not list a linked claim's peer
+        # STATUS's channel word: (CHAN_RE match or None, self.clock(), the Proc that said it, its ask's mark)
+        self.channel = None
+        self.own_tx = 0         # counts our own transmissions' starts: a reading asked before one is not valid after
+        self.settled = (0, 0, False)  # channel_since() at the last STATUS_SETTLE_S wait
         self.clock = time.monotonic  # the liveness bound's clock (the tests give their own)
 
     # -- settings
@@ -483,6 +493,8 @@ class Manager:
         if self.r.unit() and radio != self.r.cat_radio():
             return
         self.local_tx_active = active
+        if active:
+            self.own_tx += 1
         self.sync_local_tx()
 
     def sync_local_tx(self):
@@ -633,6 +645,14 @@ class Manager:
         if self.proc is None or not self.proc.connected() or not self.link_claims():
             self.heard_mono = None
             self.missing.clear()
+            # status.ale.channel is wanted with no link held too; only ale-link says it.
+            if self.proc is not None and self.proc.connected() and not self.rlsu():
+                since = self.channel_since()
+                if since != self.settled:
+                    self.settled, self.status_at = since, mono + STATUS_SETTLE_S
+                if mono >= self.status_at:
+                    self.status_at = mono + STATUS_EVERY_S
+                    self.ask_status()
             return
         if self.heard_mono is None:
             self.heard_mono, self.status_at = mono, mono
@@ -641,7 +661,24 @@ class Manager:
             return
         if mono >= self.status_at:
             self.status_at = mono + STATUS_EVERY_S
-            self.proc.send("STATUS")
+            self.ask_status()
+
+    def transmitting(self):
+        """Our own transmission: a frame at gale-key, the modem's audio (HELD), or the station's key."""
+        return bool(self.frames or self.held or self.local_tx_active)
+
+    def channel_since(self):
+        """What a channel reading must not be older than: gale_rx's dial changes, our transmissions and whether
+        one is on now."""
+        return getattr(self.r, "dial_changes", 0), self.own_tx, self.transmitting()
+
+    def ask_status(self):
+        """STATUS to ale-link, and what its reply's channel word will be good for (ale-link answers in order): None
+        when asked during our transmission or before ale-link was told of the last dial change."""
+        dials, own_tx, transmitting = self.channel_since()
+        mark = None if transmitting or getattr(self.proc, "dial_told", 0) != dials else (dials, own_tx)
+        self.proc.asked = getattr(self.proc, "asked", []) + [mark]
+        self.proc.send("STATUS")
 
     def on_status(self, ln):
         """ale-link's STATUS: a linked (or releasing) claim whose peer it does not list, STATUS_MISSING_MAX replies
@@ -649,6 +686,8 @@ class Manager:
         m = STATUS_RE.match(ln)
         if not m:
             return
+        asked = getattr(self.proc, "asked", None)
+        self.channel = (CHAN_RE.search(ln), self.clock(), self.proc, asked.pop(0) if asked else None)
         if self.holding and not self.held:
             wait = re.search(r" hold-asked wait=(tx|audio|busy|frame-or-handshake)$", ln)
             if wait:
@@ -1102,6 +1141,8 @@ class Manager:
                     self.r.log("ale-rlsu-listen", frame=peer, **listen)
         elif word == "HELD":
             self.held = self.holding and self.proc is self.hold_proc
+            if self.held:
+                self.own_tx += 1
         elif word == "STATUS":
             self.on_status(ln)
         elif word == "LEVEL":
@@ -1836,12 +1877,30 @@ class Manager:
                         choices.append({"service": svc, "channel": row["label"], "role": role})
         return choices
 
+    def channel_view(self):
+        """status.ale.channel, a label only: {"state": busy, clear or unknown}. One that
+        ale-link said also has age_s, over_db (the level over the noise floor) when it gave one, and why when it
+        gave one. A reading is unknown when it is older than the next STATUS asked, from another ale-link than the
+        one running, or asked before the last dial change or before or during our own transmission."""
+        m, at, proc, mark = self.channel or (None, 0.0, None, None)
+        age = self.clock() - at
+        dials, own_tx, transmitting = self.channel_since()
+        if transmitting or mark != (dials, own_tx):
+            return {"state": "unknown"}
+        if not m or proc is not self.proc or not proc or not proc.connected() or age > STATUS_EVERY_S + 1.0:
+            return {"state": "unknown"}
+        more = {} if m[2] is None else {"over_db": float(m[2])}
+        if m[3]:
+            more["why"] = m[3]
+        return dict(state=m[1], age_s=round(age, 1), **more)
+
     def view(self):
         name, why = self.radio()
         running = self.proc is not None and all(p.connected() for p in self.modems.values() or (self.proc,))
         return {"radio": name, "running": running,
                 "service": self.proc.service if self.proc else None, "why": self.why if self.proc is None else "",
                 "generations": [g for g, p in self.modems.items() if p.connected()],
+                "channel": self.channel_view(),
                 "lqa_poll": bool(name and self.lqa_poll_enabled()),
                 "lqa_select": bool(name and self.lqa_max_age()),
                 "lqa_max_age_s": self.lqa_max_age(),

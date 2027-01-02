@@ -544,6 +544,22 @@ private:
     double acc_ = 0, floor_ = 0, last_p_ = 0, busy_until_ = -1e18;
 };
 
+// STATUS's channel word: "chan=busy" or "chan=clear" as the detector reads it (Level::busy), with the newest
+// block's level over the noise floor, dB, or "chan=unknown". Unknown while the station transmits, with the
+// detector off or without a floor, and with no block that is not muted in the last CHANNEL_FRESH_MS (the feed
+// has stopped, or the receiver is muted). A frame arriving is busy, as for the transmit decision.
+// The newest whole block must have ended under the detector's 300 ms hang ago (span: one 100 ms block more),
+// so a loud block goes stale before busy() lets go of it and a stopped feed never reads clear.
+constexpr double CHANNEL_FRESH_MS = 399;
+inline std::string channel_state(const Level& level, double now, bool transmitting, bool receiving) {
+    if (transmitting) return "chan=unknown";
+    if (!level.span(now - CHANNEL_FRESH_MS, now)) return receiving ? "chan=busy" : "chan=unknown";
+    char b[48];
+    std::snprintf(b, sizeof b, "chan=%s over=%.1f", receiving || level.busy(now) ? "busy" : "clear",
+                  level.last_db() - level.floor_db());
+    return b;
+}
+
 // ---------------------------------------------------------------- a received frame
 
 // The words of one transmission, read as calling cycle (TO), message (CMD with DATA/REP)
@@ -869,6 +885,7 @@ public:
     bool transmitting() const { return tx_out_; }
     bool held() const { return held_; }
     bool hold_asked() const { return hold_asked_; }
+    bool receiving() const { return !frame_.empty(); }  // words of a frame not yet ended
 
     // ---- commands
 

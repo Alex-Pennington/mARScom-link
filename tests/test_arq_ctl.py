@@ -471,6 +471,149 @@ class Gate(unittest.TestCase):
         self.assertNotIn("mono", whole["link_ends"][0])
 
 
+class ChannelLabel(unittest.TestCase):
+    """status.ale.channel: ale-link's STATUS channel word, passed on by ale_ctl.Manager's view."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.r = FakeRunner(d.name, A_ADDR, {})
+        self.r.claims = {}
+        self.m = ale_ctl.Manager(self.r)
+        self.now = 100.0
+        self.m.clock = lambda: self.now
+        self.m.radio = lambda: (None, "no radio")
+        self.proc = self.m.proc = FakeProc()
+        self.proc.connected = lambda: True
+        self.r.unit = lambda: None
+        self.mono = 0.0
+
+    def ask(self):
+        """The loop until the manager asks its next STATUS of ale-link."""
+        n = self.proc.sent.count("STATUS")
+        while self.proc.sent.count("STATUS") == n:
+            self.mono += 1.0
+            self.m.liveness(self.mono)
+
+    def dial_changed(self, told=True):
+        """A tune, as gale_rx counts it, and (told) its DIAL-CHANGED sent to this ale-link."""
+        self.r.dial_changes = getattr(self.r, "dial_changes", 0) + 1
+        if told:
+            self.proc.dial_told = self.r.dial_changes
+
+    def channel(self, line=None, ask=True):
+        if line:
+            if ask:
+                self.ask()
+            self.m.on_line(line)
+        return self.m.view()["channel"]
+
+    def test_status_is_asked_with_no_link_held(self):
+        for mono in (10.0, 11.0, 10.0 + ale_ctl.STATUS_EVERY_S):
+            self.m.liveness(mono)
+        self.assertEqual(self.proc.sent, ["STATUS", "STATUS"])
+
+    def test_the_word_and_the_level(self):
+        self.assertEqual(self.channel(), {"state": "unknown"})
+        self.assertEqual(self.channel("STATUS available links=- chan=clear over=0.4"),
+                         {"state": "clear", "age_s": 0.0, "over_db": 0.4})
+        self.assertEqual(self.channel("STATUS available links=- chan=busy over=12.5 hold-asked wait=busy"),
+                         {"state": "busy", "age_s": 0.0, "over_db": 12.5})
+        for state in ("unknown", "busy"):  # no level given
+            self.assertEqual(self.channel(f"STATUS available links=- chan={state}"), {"state": state, "age_s": 0.0})
+
+    def test_never_clear_when_not_known(self):
+        clear = "STATUS available links=- chan=clear over=0.4"
+        self.channel(clear)
+        self.now += ale_ctl.STATUS_EVERY_S + 2  # ale-link has said nothing since
+        self.assertEqual(self.channel(), {"state": "unknown"})
+        self.channel(clear)
+        self.assertEqual(self.channel("STATUS ready links=-"), {"state": "unknown"}, "a modem that says no word")
+        self.channel(clear)
+        self.m.local_tx_active = True
+        self.assertEqual(self.channel(), {"state": "unknown"}, "the station transmits")
+        self.m.local_tx_active = False
+        self.m.proc = FakeProc()  # another ale-link: the old one's word is not its
+        self.m.proc.connected = lambda: True
+        self.assertEqual(self.channel(), {"state": "unknown"})
+        self.m.proc = None
+        self.assertEqual(self.channel(), {"state": "unknown"})
+
+    CLEAR = "STATUS available links=- chan=clear over=0.4"
+    SHOWN = {"state": "clear", "age_s": 0.0, "over_db": 0.4}
+
+    def test_a_dial_change_ends_the_old_channels_reading(self):
+        self.assertEqual(self.channel(self.CLEAR), self.SHOWN)
+        self.dial_changed()
+        self.assertEqual(self.channel(), {"state": "unknown"})
+        self.assertEqual(self.channel(self.CLEAR), self.SHOWN, "asked after the change")
+        self.dial_changed(told=False)
+        self.assertEqual(self.channel(self.CLEAR), {"state": "unknown"}, "ale-link not yet told")
+
+    def test_a_late_reply_is_not_the_new_channels(self):
+        self.ask()  # on the old channel; its reply is late
+        self.dial_changed()
+        self.ask()
+        self.assertEqual(self.channel(self.CLEAR, ask=False), {"state": "unknown"}, "the reply to the old ask")
+        self.assertEqual(self.channel(self.CLEAR, ask=False), self.SHOWN, "the reply to the new ask")
+        self.assertEqual(self.channel(self.CLEAR, ask=False), {"state": "unknown"}, "a line nothing asked for")
+
+    def local_tx(self, on):
+        self.m.radio_tx("r1", on)
+
+    def held(self, on):
+        if on:
+            self.m.hold()
+            self.m.on_line("HELD")
+        else:
+            self.m.unhold("send-over")
+
+    def test_no_reading_from_before_or_during_our_own_transmission(self):
+        for name in ("local_tx", "held"):
+            own = getattr(self, name)
+            with self.subTest(name, asked="before"):
+                self.assertEqual(self.channel(self.CLEAR), self.SHOWN)
+                own(True)
+                own(False)
+                self.assertEqual(self.channel(), {"state": "unknown"})
+            with self.subTest(name, asked="before, the reply after"):
+                self.ask()
+                own(True)
+                own(False)
+                self.assertEqual(self.channel(self.CLEAR, ask=False), {"state": "unknown"})
+            with self.subTest(name, asked="during"):
+                own(True)
+                self.ask()
+                own(False)
+                self.assertEqual(self.channel(self.CLEAR, ask=False), {"state": "unknown"})
+            with self.subTest(name, asked="after"):
+                self.assertEqual(self.channel(self.CLEAR), self.SHOWN)
+
+    def test_a_hold_still_waiting_shows_the_channel(self):
+        self.m.hold()
+        self.assertEqual(self.channel(self.CLEAR), self.SHOWN)
+
+    def test_asked_soon_after_a_dial_change_or_our_transmission(self):
+        self.m.liveness(10.0)
+        events = (self.dial_changed, lambda: (self.local_tx(True), self.local_tx(False)))
+        for mono, event in zip((11.0, 20.0), events):
+            self.m.liveness(mono)
+            n = self.proc.sent.count("STATUS")
+            event()
+            self.m.liveness(mono + 0.1)
+            self.assertEqual(self.proc.sent.count("STATUS"), n, "not at once: ale-link's last audio is old")
+            self.m.liveness(mono + 0.1 + ale_ctl.STATUS_SETTLE_S)
+            self.assertEqual(self.proc.sent.count("STATUS"), n + 1)
+
+    def test_why(self):
+        self.assertEqual(self.channel("STATUS available links=- chan=unknown why=no-floor"),
+                         {"state": "unknown", "age_s": 0.0, "why": "no-floor"})
+        self.assertEqual(self.channel("STATUS available links=- chan=clear over=0.4 why=off held"),
+                         dict(self.SHOWN, why="off"))
+        self.assertEqual(self.channel("STATUS available links=- chan=clear over=0.4 override=operator:TEST2 held"),
+                         self.SHOWN)
+
+
 @unittest.skipUnless(os.access(NODE, os.X_OK) and os.access(CHANNEL, os.X_OK),
                      f"no s5066-node and s5066-channel in {BUILD}")
 class Pair(unittest.TestCase):

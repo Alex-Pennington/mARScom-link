@@ -459,7 +459,7 @@ class AleLinkTest(unittest.TestCase):
             for ctl in (a, b):
                 since = time.time()
                 ctl.send("STATUS")
-                self.assertEqual(ctl.wait(r"^STATUS ", 5, after=since)[1], "STATUS available links=-")
+                self.assertRegex(ctl.wait(r"^STATUS ", 5, after=since)[1], r"^STATUS available links=- chan=\S+")
         finally:
             pair.close()
 
@@ -488,9 +488,12 @@ class AleLinkTest(unittest.TestCase):
                     self.assertIsNotNone(status)
                     return status
 
+                # STATUS says the channel at all times: not known with no audio, then the level's verdict.
+                self.assertEqual(sync(), "STATUS available links=- chan=unknown")
                 proc.stdin.write(noise(520, 3))
                 proc.stdin.flush()
-                sync("LOCAL-TX ON")
+                self.assertRegex(sync(), r"^STATUS available links=- chan=clear over=-?\d+\.\d$")
+                self.assertEqual(sync("LOCAL-TX ON"), "STATUS available links=- chan=unknown")
                 proc.stdin.write(noise(160, 3))
                 proc.stdin.flush()
                 sync()
