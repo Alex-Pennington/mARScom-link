@@ -50,6 +50,9 @@
 //                         (the station transmits: a frame of ours, LOCAL-TX, a hold, and 250 ms after), off
 //                         (--busy-db 0), no-audio (the receive feed has stopped or is muted), no-floor (under
 //                         1 s of blocks learned, or the channel has just changed). Only clear means clear.
+//                         The display says more than the decision: with no-audio a call or a HOLD is decided as
+//                         before this detector (a call waits only by "no receive sound"; a HOLD is granted), so
+//                         that the detector's repair adds no new way to refuse a call.
 //   HOLD                  the station's modem wants the radio: answered HELD once nothing of
 //                         ours is on the air, no handshake of ours is under way and the
 //                         channel is clear (no level over the floor, no frame arriving); until

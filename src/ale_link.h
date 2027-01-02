@@ -691,15 +691,23 @@ public:
         if (busy(now)) return {Channel::busy, "", true};
         if (now < counted_from) return {Channel::unknown, "tx"};
         if (block_owed) return {Channel::unknown, "no-audio"};
+        // Not before the spectrum test has its blocks again: at a start, on a new channel, after our key and after
+        // a mute (also the first second of a signal that follows zeros).
+        if (!shape_.ready()) return {Channel::unknown, "no-floor"};
         return {Channel::clear, "", true};
     }
-    // A transmission of our own wish must wait: anything but a channel read clear. Our own transmitter is the
-    // controller's matter, and margin 0 is the operator's choice to listen to nothing.
+    // The decision: a transmission of our own wish must wait while the channel reads busy, and while sound comes
+    // and the detector cannot judge it yet (no-floor). Our own transmitter is the controller's matter, and margin 0
+    // is the operator's choice to listen to nothing.
+    // WHERE THE DISPLAY SAYS MORE: with no audio (a muted or squelched receiver, a stand with no noise, a stopped
+    // feed) report() says unknown, never clear, and the decision is the one of before this detector: this function
+    // adds no refusal. A call of our own wish is held by the controller's own rule (no receive sound, sound()); a
+    // HOLD is granted. The detector is repaired here, and no new way to refuse a call comes with it.
     bool occupied(double now) const {
         if (!on_) return false;
         if (busy(now) || signal(now)) return true;
         const auto s = state(now, false, false);
-        return s.heard == Channel::unknown && std::strcmp(s.why, "tx") != 0;
+        return s.heard == Channel::unknown && !std::strcmp(s.why, "no-floor");
     }
     // Only the floor and the spectrum test are still to come (a start, a new channel), and nothing reads busy:
     // not clear, but this time is listening and does not start Twt again (A.5.4.7.1).
@@ -713,9 +721,6 @@ public:
                        bool block_owed = false) const {
         const auto s = state(now, transmitting, receiving, counted_from, block_owed);
         if (s.heard == Channel::unknown) return std::string("chan=unknown why=") + s.why;
-        // For the display only "clear" means clear: not before the spectrum test has its blocks again (after our
-        // key or a mute). A call is not held by this: Twt outlasts it.
-        if (s.heard == Channel::clear && !shape_.ready()) return "chan=unknown why=no-floor";
         const char* word = s.heard == Channel::busy ? "busy" : "clear";
         if (!s.level_known) return std::string("chan=") + word;
         char b[48];

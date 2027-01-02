@@ -315,13 +315,13 @@ void noise_and_end() {
 void unknown_is_not_clear() {
     std::printf("a channel not heard is not clear:\n");
     al::Level level{4.0};
-    CHECK(occupied(level, 0, 0), "before any audio");
+    CHECK(!occupied(level, 0, 0), "before any audio the decision is the controller's (no receive sound)");
     Air air(15);
     air.run(300, nullptr, 0, 1, [] {});
     CHECK(occupied(air.level, air.t, 0), "before the floor is learned");
     air.run(5000, nullptr, 0, 1, [] {});
     CHECK(!occupied(air.level, air.t, 0), "clear after 5 s of noise");
-    CHECK(occupied(air.level, air.t + 2000, 0), "the feed has stopped");
+    CHECK(!occupied(air.level, air.t + 2000, 0), "the feed has stopped: the controller's rule holds the call");
 }
 
 // STATUS's channel word: clear only when the receiver knows.
@@ -642,24 +642,57 @@ void late_and_start() {
         }
 }
 
+// A feed of zeros: the display says unknown, and the decision is the one of before (a call waits for receive
+// sound, a HOLD is granted).
+void zeros_feed() {
+    std::printf("ten seconds of zeros:\n");
+    Air air(22);
+    air.run(10000, nullptr, 0, 0, [] {});
+    const std::string w = words(air.level, air.t, false, false, 0);
+    CHECK(w.empty() || w == "chan=unknown why=no-audio", "display: %s", w.c_str());
+    CHECK(!occupied(air.level, air.t, 0), "the detector adds no refusal");
+    al::Controller ctl(Call::cfg(), air.t);
+    ctl.expect_sound();  // as ale-link: zeros are not sound
+    int keyed = 0;
+    std::vector<std::string> failed;
+    const auto step = [&] {
+        tell(ctl, air.level, air.t, 0);
+        ctl.tick(air.t);
+        keyed += bool(ctl.take_tx(air.t));
+        for (auto& e : ctl.take_events())
+            if (e.kind == al::Event::FAILED) failed.push_back(e.text);
+    };
+    ctl.link("TSB", air.t);
+    air.run(15000, nullptr, 0, 0, step);
+    CHECK(keyed == 0 && failed.size() == 1 && failed[0].rfind("no receive sound", 0) == 0, "no call, as before");
+    ctl.hold(air.t);
+    air.run(1000, nullptr, 0, 0, step);
+    CHECK(ctl.held(), "a hold is granted, as before");
+}
+
 // The two-station stand of 2027-01-02: its air has no noise, so the receive audio is digital zeros until the far
 // station's 110A (12 s, RMS about 7700). A level floor taken from the first block heard IS the signal: the channel
 // read clear 7 s into it, at this station's own dial change, and it went on the air over the far station.
 void stand_110a() {
     std::printf("a strong 110A out of digital silence, a dial change or a start in it:\n");
     constexpr double SNR = 29.4;  // RMS about 7700 against the noise figure this file scales by
-    for (bool start : {false, true}) {
+    // mode 0: a dial change 7 s into the signal; 1: ale-link starts there; 2: the stand's own way, a burst before
+    // this one (a level floor learned from it), zeros, and a call asked just as the next burst begins.
+    for (int mode : {0, 1, 2}) {
         Air air(23);
         Source sig(Kind::psk110, 5);
         al::Config cfg = Call::cfg();
         std::unique_ptr<al::Controller> ctl;
+        bool playing = false;
         const auto make = [&] {
             ctl = std::make_unique<al::Controller>(cfg, air.t);
+            ctl->expect_sound();  // as ale-link: zeros are not sound
         };
         make();
         double clear_ms = 0, keyed_at = -1, tx_end = -1;
         bool count = false;
         const auto step = [&] {
+            if (playing) ctl->sound(air.t);
             tell(*ctl, air.level, air.t, 0);
             ctl->tick(air.t);
             if (ctl->take_tx(air.t)) {
@@ -676,23 +709,32 @@ void stand_110a() {
             clear_ms += count && clear ? 10 : 0;
         };
         air.run(3000, nullptr, 0, 0, step);  // digital silence
-        if (!start) {
-            count = true;
+        if (mode == 2) {
+            playing = true;
+            air.run(8000, &sig, SNR, 0, step);
+            playing = false;
+            air.run(5000, nullptr, 0, 0, step);
+        }
+        playing = true;
+        count = true;
+        if (mode == 0) {
             air.run(7000, &sig, SNR, 0, step);
             retune(air.level, "", air.t, 0);
             ctl->dial_changed(air.t);
-        } else {
+        } else if (mode == 1) {
             air.run(7000, &sig, SNR, 0, [] {});
             air.level = al::Level(4.0);  // ale-link starts here
             make();
-            count = true;
+        } else {
+            air.run(150, &sig, SNR, 0, step);
         }
         ctl->link("TSB", air.t);
         air.run(5000, &sig, SNR, 0, step);
+        playing = false;
         const double end = air.t;
         count = false;
         air.run(10000, nullptr, 0, 0, step);
-        const char* what = start ? "a start" : "a dial change";
+        const char* what = mode == 0 ? "a dial change" : mode == 1 ? "a start" : "a second burst";
         CHECK(clear_ms == 0, "%s in it: read clear for %.0f ms of the signal", what, clear_ms);
         CHECK(keyed_at < 0 || keyed_at >= end, "%s in it: keyed %.0f ms before the signal ended", what, end - keyed_at);
     }
@@ -714,6 +756,7 @@ int main(int argc, char** argv) {
     quiet_audio();
     override_one_call();
     override_visit();
+    zeros_feed();
     stand_110a();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
