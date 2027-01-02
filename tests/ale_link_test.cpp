@@ -582,6 +582,59 @@ void test_busy() {
     if (f) std::printf("  continuous traffic: FAILED \"%s\" after %.0f ms\n", f->text.c_str(), f->t - t1);
 }
 
+// One channel of a round (VISIT; A.5.5.2.3.2, A.5.5.3.1): a full Twt of listening from the request on, whatever
+// was heard before it, one call, and busy within the visit's own limit.
+void test_visit() {
+    std::printf("a visit of a round:\n");
+    constexpr double VISIT = 6000, LISTEN = 2000 + al::VISIT_MARGIN_MS;
+    const auto ask = [](Sim& s) { s.a.ctl.link("TSB", s.t, "", 0, false, al::aqc::undeclared_resource, false, VISIT); };
+    {
+        Sim s(config("TSA"), config("TSB"), 10, 41);
+        s.report_a_audio = true;
+        s.run_until(10000);  // quiet long before the request: that listening does not count
+        const double t0 = s.t;
+        ask(s);
+        CHECK(s.run_until(t0 + 30000, [&] { return s.a.ctl.linked("TSB"); }), "links");
+        CHECK(!s.a.tx_spans.empty() && s.a.tx_spans[0].first - t0 >= LISTEN - 1, "listens on the channel first");
+    }
+    {
+        Sim s(config("TSA"), config("TSB"), 10, 42);
+        s.report_a_audio = true;
+        s.b.present = false;
+        s.run_until(10000);
+        ask(s);
+        s.run_until(s.t + 30000, [&] { return find(s.a, al::Event::FAILED) != nullptr; });
+        auto* f = find(s.a, al::Event::FAILED);
+        CHECK(f && f->text == "no response (1 call)", "one call, then failed");
+        CHECK(s.a.tx_spans.size() == 1, "one call on the air (%zu)", s.a.tx_spans.size());
+        // The next plain request is today's: two calls.
+        const double t1 = s.t;
+        s.a.ctl.link("TSB", s.t);
+        s.run_until(s.t + 30000, [&] { return find(s.a, al::Event::FAILED, t1 + 1) != nullptr; });
+        CHECK(s.a.tx_spans.size() == 3, "a plain call still makes two (%zu)", s.a.tx_spans.size());
+    }
+    {
+        Sim s(config("TSA"), config("TSB"), 10, 43);
+        s.report_a_audio = true;
+        s.run_until(10000);
+        s.int_from = s.t + 50;  // traffic that the old channel did not have
+        s.int_to = s.t + 60000;
+        const double t0 = s.t;
+        ask(s);
+        s.run_until(t0 + 20000, [&] { return find(s.a, al::Event::FAILED) != nullptr; });
+        auto* f = find(s.a, al::Event::FAILED);
+        CHECK(f && f->text == "channel busy" && f->t - t0 <= VISIT + 20, "busy within the visit's limit");
+        CHECK(s.a.tx_spans.empty(), "never keyed over the traffic");
+    }
+    {
+        Sim s(config("TSA"), config("TSB"), 10, 44);  // no audio reported: a stopped feed is not a clear channel
+        s.run_until(10000);
+        ask(s);
+        s.run_until(s.t + 20000, [&] { return find(s.a, al::Event::FAILED) != nullptr; });
+        CHECK(find(s.a, al::Event::FAILED) && s.a.tx_spans.empty(), "no audio, no call");
+    }
+}
+
 // RELEASE of a call that is still listening stops it: one FAILED, nothing keyed, and the next call is its own.
 void test_release_listening() {
     std::printf("release while listening:\n");
@@ -1992,6 +2045,10 @@ int main(int argc, char** argv) {
         test_aqc_cancel_queued_follow_on();
         return failures ? 1 : 0;
     }
+    if (argc > 1 && !std::strcmp(argv[1], "--visit")) {
+        test_visit();
+        return failures != 0;
+    }
     if (argc > 1 && !std::strcmp(argv[1], "--lqa-poll")) {
         test_lqa_poll();
         return failures != 0;
@@ -2018,6 +2075,7 @@ int main(int argc, char** argv) {
     test_dial_change();
     test_own_key();
     test_no_receive_sound();
+    test_visit();
     test_floor_after_key();
     test_crossed();
     test_not_keyed();

@@ -423,6 +423,28 @@ struct Call {
     }
 };
 
+// The order on the first channel of a round (VISIT): one call with no listen, and the next channel listens.
+template <class C>
+auto order_visit(C& c, double t, int) -> decltype(c.link_override("TSB", t, "", 0.0, 6000.0), void()) {
+    c.link_override("TSB", t, "", 0, 6000);
+}
+template <class C>
+void order_visit(C&, double, long) {}
+
+void override_visit() {
+    std::printf("the operator's order on the first channel of a round:\n");
+    Call c;
+    c.busy_channel();
+    const double t0 = c.air.t;
+    order_visit(c.ctl, c.air.t, 0);
+    c.run(15000);
+    CHECK(c.keyed.size() == 1 && c.keyed[0] - t0 < 100, "one call, with no listening first (%zu keyed)", c.keyed.size());
+    CHECK(c.failed.size() == 1 && c.failed[0] == "no response (1 call)", "and no retry");
+    c.ctl.link("TSB", c.air.t);
+    c.run(15000);
+    CHECK(c.keyed.size() == 1 && c.failed.size() == 2, "the next channel listens (%zu keyed)", c.keyed.size());
+}
+
 void override_one_call() {
     std::printf("the operator's order, for one call:\n");
     {
@@ -634,6 +656,7 @@ int main(int argc, char** argv) {
     late_and_start();
     quiet_audio();
     override_one_call();
+    override_visit();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

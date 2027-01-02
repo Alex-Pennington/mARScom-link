@@ -22,13 +22,15 @@
 //   LINK ADDR [SCAN MS] [AMD TEXT]  ask for a link to ADDR; SCAN: ADDR may be scanning, so the call
 //                         opens with a scanning call MS long (Tsc, MIL-STD-188-141B A.5.5.3.1; at most
 //                         Ts max, 50 s) and waits Twr + Tt for the response; AMD: a message in the call
-//   LINK-OVERRIDE ADDR [SCAN MS] [AMD TEXT]  an operator's order for ONE call: no listen before transmit
+//   LINK ADDR [SCAN MS] VISIT MS [AMD TEXT]  one channel of a round over several: one call, after a full
+//                         listen on this channel; FAILED "channel busy" when it is not clear in MS
+//   LINK-OVERRIDE ADDR [SCAN MS] [VISIT MS] [AMD TEXT]  an operator's order for ONE call: no listen before transmit
 //                         (MIL-STD-188-141B A.5.4.7.3, emergency use). The call and its retry only. For a
 //                         person's order, never automatic. Every other gate stays (the frame is keyed as any
 //                         other). It ends with that call, and when this client goes. STATUS shows
 //                         override=operator:ADDR while it stands.
-//                         It is not a VISIT of a round: when LINK ADDR VISIT MS is merged here, LINK-OVERRIDE
-//                         must accept VISIT MS too, so that a round's ordered first channel stays one call.
+//                         With VISIT MS it is the first channel of a round: one call, no retry. The round's
+//                         later channels are plain LINK VISIT and listen.
 //   DIAL-CHANGED [KEY]    the radio's dial or mode changed; KEY names the new channel, and its noise floor is
 //                         kept under that name
 //   RELEASE ADDR          end the link to ADDR (a TWAS frame)
@@ -641,6 +643,21 @@ int main(int argc, char** argv) {
                 is >> rest;
                 for (auto& ch : rest) ch = char(std::toupper(ch));
             }
+            double visit_ms = 0;
+            if ((verb == "LINK" || ordered) && !many && rest == "VISIT") {
+                std::string ms;
+                is >> ms;
+                char* end = nullptr;
+                visit_ms = std::strtod(ms.c_str(), &end);
+                if (ms.empty() || *end || !std::isfinite(visit_ms) ||
+                    visit_ms < cfg.twt_ms + al::VISIT_MARGIN_MS || visit_ms > 60000) {
+                    c.out += "ERROR VISIT is Twt plus 500 to 60000 ms\n";
+                    return;
+                }
+                rest.clear();
+                is >> rest;
+                for (auto& ch : rest) ch = char(std::toupper(ch));
+            }
             if (verb == "POLL" && (!rest.empty() || !cfg.poll_lqa || !cfg.lqa)) {
                 c.out += "ERROR POLL requires enabled LQA polling and accepts only SCAN\n";
                 return;
@@ -676,7 +693,7 @@ int main(int argc, char** argv) {
                 logf("operator's order: LINK-OVERRIDE %s: this one call goes without listen before transmit; channel %s",
                      addr.c_str(), level.report(now, ctl.transmitting(), ctl.receiving(), ctl.listen_from()).c_str());
                 override_client = c.fd;
-                ctl.link_override(addr, now, amd, scan_ms);
+                ctl.link_override(addr, now, amd, scan_ms, visit_ms);
                 return;
             }
             if (many) {
@@ -686,7 +703,7 @@ int main(int argc, char** argv) {
             }
             logf("command %s %s%s%s", verb.c_str(), addr.c_str(), scan_ms > 0 ? " (scanning call)" : "", amd.empty() ? "" : " (with AMD)");
             ctl.link(addr, now, amd, scan_ms, resource.has_value(), resource.value_or(al::aqc::undeclared_resource),
-                     verb == "POLL");
+                     verb == "POLL", visit_ms);
         } else if (verb == "CHANNEL") {
             std::string receive, transmit, rx_mode, tx_mode, extra;
             al::aqc::MeetMe channel{};
