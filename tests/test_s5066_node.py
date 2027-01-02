@@ -238,6 +238,41 @@ class NodeTest(unittest.TestCase):
     def assertNothing(self, client, wait=0.3):
         self.assertIsNone(client.recv(timeout=wait))
 
+    def test_d_mtu_setting(self):
+        """`mtu = N`: the node announces N in S_BIND_ACCEPTED, takes N bytes at most, and starts only in range."""
+        def start(extra):
+            port, = free_ports(1, socket.SOCK_STREAM)
+            path = os.path.join(self.dir, "node-mtu.conf")
+            with open(path, "w") as f:
+                f.write(f"address = {ADDR_A:#x}\nlisten = 127.0.0.1:{port}\n{extra}")
+            p = subprocess.Popen([NODE, "--config", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(lambda: (p.kill(), p.wait()))
+            return p, port
+
+        # Keep these clients out of the dissector's check below, which wants the one MTU of nodes a and b.
+        n, m = len(TRANSCRIPTS), len(EXPECTED)
+        self.addCleanup(lambda: (TRANSCRIPTS.__delitem__(slice(n, None)), EXPECTED.__delitem__(slice(m, None))))
+        # 4096; the largest with the default max_segment and max_window; the largest of all.
+        for mtu, extra in ((4096, ""), (25593, ""), (65522, "max_segment = 1023\n")):
+            p, port = start(f"mtu = {mtu}\n{extra}")
+            for _ in range(100):
+                try:
+                    c = Client(port)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            c.send(bind_request(3))
+            self.assertEqual(c.recv(), {"type": BIND_ACCEPTED, "sap": 3, "mtu": mtu})
+            c.send(unidata_request(3, ADDR_B, bytes(mtu + 1)))
+            r = c.recv()
+            self.assertEqual((r["type"], r["reason"]), (UNIDATA_REJECTED, 4))
+            c.close()
+            p.terminate()
+            p.wait(timeout=5)
+        for extra in ("mtu = 0\n", "mtu = 25594\n", "mtu = 65523\nmax_segment = 1023\n"):
+            p, _ = start(extra)
+            self.assertNotEqual(p.wait(timeout=5), 0, extra)
+
     # ---- the exchange the brief names
 
     def test_a_bind_send_confirm_indicate(self):
