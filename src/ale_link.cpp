@@ -544,7 +544,8 @@ int main(int argc, char** argv) {
                      (links.empty() ? "-" : links) + " " + level.report(now,
                          ctl.transmitting() || ctl.held() || std::any_of(clients.begin(), clients.end(),
                              [](const auto& item) { return item.second.local_tx; }),
-                         ctl.receiving()) +
+                         ctl.receiving(), ctl.listen_from(),
+                         ctl.hold_asked() && !level.observed_since(hold_start)) +
                      (ctl.override_peer().empty() ? "" : " override=operator:" + ctl.override_peer()) +
                      (ctl.held() ? " held" : ctl.hold_asked() ? " hold-asked" : "") +
                      (ctl.hold_asked() ? std::string(" wait=") +
@@ -673,7 +674,7 @@ int main(int argc, char** argv) {
                     return;
                 }
                 logf("operator's order: LINK-OVERRIDE %s: this one call goes without listen before transmit; channel %s",
-                     addr.c_str(), level.report(now, ctl.transmitting(), ctl.receiving()).c_str());
+                     addr.c_str(), level.report(now, ctl.transmitting(), ctl.receiving(), ctl.listen_from()).c_str());
                 override_client = c.fd;
                 ctl.link_override(addr, now, amd, scan_ms);
                 return;

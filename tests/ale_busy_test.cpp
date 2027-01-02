@@ -62,6 +62,14 @@ auto retune(L& l, const std::string& key, double t, int) -> decltype(l.retune(ke
 template <class L>
 void retune(L&, const std::string&, double, long) {}
 
+// STATUS's channel words with the controller's own count of the silence, and a block owed to a hold.
+template <class L, class C>
+auto status(const L& l, const C& c, double t, bool owed, int) -> decltype(l.report(t, false, false, c.listen_from(), owed)) {
+    return l.report(t, false, false, c.listen_from(), owed);
+}
+template <class L, class C>
+std::string status(const L& l, const C&, double t, bool, long) { return l.busy(t) ? "chan=busy" : "chan=clear"; }
+
 // STATUS's channel words (none on the detector of before).
 template <class L>
 auto words(const L& l, double t, bool tx, bool rx, int) -> decltype(l.report(t, tx, rx)) { return l.report(t, tx, rx); }
@@ -531,6 +539,55 @@ void dial_change() {
     }
 }
 
+// Audio that may be late, a hold's owed block, and a start on a signal.
+void late_and_start() {
+    std::printf("late audio, a hold's block, a start on a signal:\n");
+    // After a dial change and after another transmitter's key, nothing reads clear while the controller does not
+    // count the silence.
+    for (bool dial : {true, false}) {
+        Call c;
+        c.run(8000);
+        CHECK(status(c.air.level, c.ctl, c.air.t, false, 0).rfind("chan=clear", 0) == 0, "clear before");
+        if (dial) {
+            retune(c.air.level, "", c.air.t, 0);
+            c.ctl.dial_changed(c.air.t);
+        } else {
+            c.air.level.local_tx(true, c.air.t);
+            c.run(1000);
+            c.air.level.local_tx(false, c.air.t);
+            c.ctl.own_key_over(c.air.t);
+        }
+        const double at = c.air.t;
+        double first = -1;
+        c.air.run(4000, nullptr, 0, 1, [&] {
+            tell(c.ctl, c.air.level, c.air.t, 0);
+            c.ctl.tick(c.air.t);
+            if (first < 0 && status(c.air.level, c.ctl, c.air.t, false, 0).rfind("chan=clear", 0) == 0) first = c.air.t - at;
+        });
+        CHECK(first >= al::FEED_STALL_MS - 10, "%s: first clear %.0f ms after", dial ? "dial change" : "key over", first);
+    }
+    {
+        Call c;
+        c.run(8000);
+        CHECK(status(c.air.level, c.ctl, c.air.t, true, 0) == "chan=unknown why=no-audio", "a block owed: not clear");
+    }
+    // A new ale-link on a signal: unknown, then busy, and never clear.
+    for (Kind k : {Kind::carrier, Kind::fsk, Kind::ale, Kind::psk110, Kind::psk1200})
+        for (double snr : {6.0, 20.0}) {
+            Air air(19);
+            Source s(k, 5);
+            double clear_at = -1, busy_at = -1;
+            air.run(60000, &s, snr, 1, [&] {
+                const std::string w = words(air.level, air.t, false, false, 0);
+                const bool clear = w.empty() ? !occupied(air.level, air.t, 0) : w.rfind("chan=clear", 0) == 0;
+                if (clear && clear_at < 0) clear_at = air.t;
+                if (w.rfind("chan=busy", 0) == 0 && busy_at < 0) busy_at = air.t;
+            });
+            CHECK(clear_at < 0, "%s at %.0f dB from the start: clear at %.0f ms", name(k), snr, clear_at);
+            CHECK(busy_at >= 0 && busy_at <= 1200, "%s at %.0f dB from the start: busy at %.0f ms", name(k), snr, busy_at);
+        }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -543,6 +600,7 @@ int main(int argc, char** argv) {
     unknown_is_not_clear();
     channel_words();
     dial_change();
+    late_and_start();
     override_one_call();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);

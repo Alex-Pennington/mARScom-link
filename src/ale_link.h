@@ -663,12 +663,20 @@ public:
     // unknown is never clear; why says so: tx (ours, and the 250 ms after LOCAL-TX or a frame of ours),
     // off (margin 0), no-audio (no block that is not muted in the last hang_ms), no-floor (the floor has not
     // yet had settle_ms of blocks, or the channel has just changed).
+    // `counted_from` (Controller::listen_from): before it the audio may be late, from another channel or from our
+    // own transmitter, and the controller does not count its silence, so it does not read clear (why: tx).
+    // `block_owed`: a hold waits for a whole block heard since it was asked (observed_since); until then neither
+    // (why: no-audio). A busy reading stays busy in both.
+    // LIMIT: a block's time is the time its audio arrived. A feed that runs behind by L is read as the channel
+    // was L ago, and quiet audio held back and delivered in a group reads as quiet now. FEED_STALL_MS (1 s) is
+    // the most a working feed holds; ale-link cannot bound a broken one.
     struct Channel {
         enum Heard { clear, busy, unknown } heard;
         const char* why;
         bool level_known = false;  // sound heard and a floor learned: the level over it means something
     };
-    Channel state(double now, bool transmitting, bool receiving) const {
+    Channel state(double now, bool transmitting, bool receiving, double counted_from = -1e18,
+                  bool block_owed = false) const {
         if (transmitting || local_tx_ || frozen_ || now < resume_at_) return {Channel::unknown, "tx"};
         bool heard = false;
         for (auto b = hist_.rbegin(); b != hist_.rend() && !heard && now - b->t < hang_ms_; ++b) heard = !b->muted;
@@ -676,7 +684,10 @@ public:
         const char* why = !heard ? "no-audio" : learned_ < settle_ || now < skip_until_ ? "no-floor" : nullptr;
         if (receiving || signal(now)) return {Channel::busy, "", !why};
         if (why) return {Channel::unknown, why};
-        return {busy(now) ? Channel::busy : Channel::clear, "", true};
+        if (busy(now)) return {Channel::busy, "", true};
+        if (now < counted_from) return {Channel::unknown, "tx"};
+        if (block_owed) return {Channel::unknown, "no-audio"};
+        return {Channel::clear, "", true};
     }
     // A transmission of our own wish must wait: anything but a channel read clear. Our own transmitter is the
     // controller's matter, and margin 0 is the operator's choice to listen to nothing.
@@ -694,8 +705,9 @@ public:
     }
     // "chan=busy|clear over=DB" (no over= for a frame arriving with no level to give), or
     // "chan=unknown why=tx|off|no-audio|no-floor". Only clear means clear.
-    std::string report(double now, bool transmitting, bool receiving) const {
-        const auto s = state(now, transmitting, receiving);
+    std::string report(double now, bool transmitting, bool receiving, double counted_from = -1e18,
+                       bool block_owed = false) const {
+        const auto s = state(now, transmitting, receiving, counted_from, block_owed);
         if (s.heard == Channel::unknown) return std::string("chan=unknown why=") + s.why;
         const char* word = s.heard == Channel::busy ? "busy" : "clear";
         if (!s.level_known) return std::string("chan=") + word;
@@ -1112,6 +1124,7 @@ public:
     bool linked(const std::string& a) const { return links_.count(a) > 0; }
     bool transmitting() const { return tx_out_; }
     bool receiving() const { return !frame_.empty(); }  // words of a frame not yet ended
+    double listen_from() const { return listen_from_; }  // silence is counted from here (Level::state)
     bool held() const { return held_; }
     bool hold_asked() const { return hold_asked_; }
 

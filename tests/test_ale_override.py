@@ -55,6 +55,31 @@ class OverrideTest(base.TxDirTest):
         self.assertNotIn("override=", line)
         other.close()
 
+    def status(self, after):
+        self.c.send("STATUS")
+        _, line = self.c.wait(r"^STATUS ", 3, after)
+        return line
+
+    def test_not_clear_while_the_silence_is_not_counted(self):
+        # A.5.4.7: audio that may be late (another transmitter's key, a dial change) does not read clear.
+        time.sleep(2.5)
+        self.assertIn("chan=clear", self.status(time.time()))
+        for commands in (("LOCAL-TX ON", "LOCAL-TX OFF"), ("DIAL-CHANGED made/USB",)):
+            for command in commands:
+                self.c.send(command)
+            time.sleep(0.5)
+            self.assertNotIn("chan=clear", self.status(time.time()), commands)
+            time.sleep(2.5)
+            self.assertIn("chan=clear", self.status(time.time()), commands)
+
+    def test_not_clear_while_a_hold_waits_for_a_block(self):
+        time.sleep(2.5)
+        after = time.time()
+        self.c.s.sendall(b"HOLD\nSTATUS\n")
+        _, line = self.c.wait(r"^STATUS ", 3, after)
+        if "wait=audio" in line:
+            self.assertNotIn("chan=clear", line)
+
     def test_only_one_address_and_no_other_argument(self):
         for command in ("LINK-OVERRIDE AAA,BBB", "LINK-OVERRIDE TSB AQC 1", "LINK-OVERRIDE TSB VISIT 5000"):
             start = time.time()
