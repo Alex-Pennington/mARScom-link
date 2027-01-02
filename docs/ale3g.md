@@ -964,9 +964,14 @@ threshold for its traffic listen.
   busy. A caller that hears CONTINUE, NO_TRAF_CHAN with its link id records
   the call as failed (ListenForResponse's other-command branch). With no
   blocks after the call, local policy declares VACANT at 760 ms on the
-  wall clock. With samples, quiet must
-  begin within 50 ms of the call end and last through the listen
-  (`tools/ale_rlsu.py:45-48,287-298`).
+  wall clock. With samples, the listen reads occupied when 3 or more of its 40 ms
+  blocks, in any order, are at `ale-rlsu-busy-dbfs` or over, or when the
+  heard blocks do not reach back to within 72 ms of the call's end. A
+  block that ends in those 72 ms is the call's own tail and does not count
+  (`tools/ale_rlsu.py`: `LISTEN_BUSY_BLOCKS`, `CALL_TAIL_S`, `listen_busy`).
+- **Known limit: BW0.** The listen measures levels only. It does not meet
+  the 3G-ALE (BW0) rows of table C-II (§C.4.6.1.2): 50 percent detection
+  at -9 dB and 95 percent at -6 dB (mARScom-link issue 24).
 - **Radio head.** The controller requests prepared replies on a head too
   (`tools/ale_ctl.py:604`). It records the announced alternative but binds
   it only for gale-key (`tools/ale_ctl.py:895,1049-1054`). A vacant verdict
