@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <cstring>
 #include <random>
 #include <string>
@@ -641,6 +642,62 @@ void late_and_start() {
         }
 }
 
+// The two-station stand of 2027-01-02: its air has no noise, so the receive audio is digital zeros until the far
+// station's 110A (12 s, RMS about 7700). A level floor taken from the first block heard IS the signal: the channel
+// read clear 7 s into it, at this station's own dial change, and it went on the air over the far station.
+void stand_110a() {
+    std::printf("a strong 110A out of digital silence, a dial change or a start in it:\n");
+    constexpr double SNR = 29.4;  // RMS about 7700 against the noise figure this file scales by
+    for (bool start : {false, true}) {
+        Air air(23);
+        Source sig(Kind::psk110, 5);
+        al::Config cfg = Call::cfg();
+        std::unique_ptr<al::Controller> ctl;
+        const auto make = [&] {
+            ctl = std::make_unique<al::Controller>(cfg);
+        };
+        make();
+        double clear_ms = 0, keyed_at = -1, tx_end = -1;
+        bool count = false;
+        const auto step = [&] {
+            tell(*ctl, air.level, air.t, 0);
+            ctl->tick(air.t);
+            if (ctl->take_tx(air.t)) {
+                if (keyed_at < 0) keyed_at = air.t;
+                tx_end = air.t + 10;
+            }
+            if (tx_end >= 0 && air.t >= tx_end) {
+                ctl->on_tx_done(air.t, true);
+                tx_end = -1;
+            }
+            ctl->take_events();
+            const std::string w = words(air.level, air.t, false, false, 0);
+            const bool clear = w.empty() ? !occupied(air.level, air.t, 0) : w.rfind("chan=clear", 0) == 0;
+            clear_ms += count && clear ? 10 : 0;
+        };
+        air.run(3000, nullptr, 0, 0, step);  // digital silence
+        if (!start) {
+            count = true;
+            air.run(7000, &sig, SNR, 0, step);
+            retune(air.level, "", air.t, 0);
+            ctl->dial_changed(air.t);
+        } else {
+            air.run(7000, &sig, SNR, 0, [] {});
+            air.level = al::Level(4.0);  // ale-link starts here
+            make();
+            count = true;
+        }
+        ctl->link("TSB", air.t);
+        air.run(5000, &sig, SNR, 0, step);
+        const double end = air.t;
+        count = false;
+        air.run(10000, nullptr, 0, 0, step);
+        const char* what = start ? "a start" : "a dial change";
+        CHECK(clear_ms == 0, "%s in it: read clear for %.0f ms of the signal", what, clear_ms);
+        CHECK(keyed_at < 0 || keyed_at >= end, "%s in it: keyed %.0f ms before the signal ended", what, end - keyed_at);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -657,6 +714,7 @@ int main(int argc, char** argv) {
     quiet_audio();
     override_one_call();
     override_visit();
+    stand_110a();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;
