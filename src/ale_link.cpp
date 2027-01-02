@@ -32,6 +32,12 @@
 //   DIAL-CHANGED [KEY]    the radio's dial or mode changed; KEY names the new channel, and its noise floor is
 //                         kept under that name
 //   RELEASE ADDR          end the link to ADDR (a TWAS frame)
+//                         Of a call not yet linked: nothing more of it is sent, and a frame on the air plays
+//                         to its end; FAILED ADDR released before linking. Two limits. (1) Released while the
+//                         acknowledgment is on the air, a TWAS follows it; a station controller that ends its
+//                         claim at FAILED refuses that frame, and the far station's link then ends by its Twa.
+//                         (2) Until the released call's response can no longer start, a call from ADDR reads
+//                         as that response and is dropped: a true new call in that window is lost once.
 //   ACTIVITY ADDR [MS]    traffic with ADDR: restart Twa, optionally with a longer preset
 //   SPECTRUM ON|OFF       subscribe to this channel’s audio spectrum on this connection
 //   STATUS                answered by one STATUS line
